@@ -1,0 +1,13 @@
+node_modules
+dist
+.git
+.github
+test
+infra
+docs
+*.md
+.env
+.env.*
+*.pem
+*.tfstate
+*.tfvars
