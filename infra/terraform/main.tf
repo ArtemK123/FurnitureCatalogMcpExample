@@ -1,3 +1,7 @@
+locals {
+  name = "${var.project_name}-${var.environment}"
+}
+
 data "aws_vpc" "default" {
   default = true
 }
@@ -35,7 +39,7 @@ data "aws_ami" "amazon_linux_2023_arm" {
 }
 
 resource "aws_security_group" "mcp" {
-  name        = "${var.project_name}-sg"
+  name        = "${local.name}-sg"
   description = "HTTP and HTTPS for the furniture catalog MCP. SSH stays closed unless I set a CIDR."
   vpc_id      = data.aws_vpc.default.id
 
@@ -75,7 +79,8 @@ resource "aws_security_group" "mcp" {
   }
 
   tags = {
-    Name = "${var.project_name}-sg"
+    Name        = "${local.name}-sg"
+    Environment = var.environment
   }
 }
 
@@ -102,6 +107,7 @@ resource "aws_instance" "mcp" {
   }
 
   tags = {
-    Name = var.project_name
+    Name        = local.name
+    Environment = var.environment
   }
 }

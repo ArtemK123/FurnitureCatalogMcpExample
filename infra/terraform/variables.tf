@@ -4,9 +4,19 @@ variable "aws_region" {
   default     = "us-east-1"
 }
 
+variable "environment" {
+  type        = string
+  description = "stage or prod. Names, tags, and state stay separate."
+
+  validation {
+    condition     = contains(["stage", "prod"], var.environment)
+    error_message = "environment must be stage or prod."
+  }
+}
+
 variable "project_name" {
   type        = string
-  description = "Name tag, and the prefix on the security group."
+  description = "Prefix for the Name tag. The environment is appended."
   default     = "furniture-catalog-mcp"
 }
 

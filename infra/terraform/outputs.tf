@@ -12,3 +12,13 @@ output "instance_id" {
   description = "EC2 instance id."
   value       = aws_instance.mcp.id
 }
+
+output "environment" {
+  description = "stage or prod."
+  value       = var.environment
+}
+
+output "name" {
+  description = "Name tag on the instance."
+  value       = local.name
+}

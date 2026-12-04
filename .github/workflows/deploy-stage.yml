@@ -1,0 +1,39 @@
+name: deploy-stage
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-stage
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.14.8
+      - name: Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::760366575309:role/furniture-catalog-mcp-gha
+          aws-region: us-east-1
+      - name: Init
+        run: terraform init -input=false -backend-config=backend-stage.hcl
+      - name: Apply stage
+        run: terraform apply -input=false -auto-approve -var=environment=stage
