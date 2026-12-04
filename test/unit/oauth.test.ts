@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { describe, it } from "node:test";
+import { loadConfig } from "../../src/config.js";
+import { GITHUB_CALLBACK_PATH } from "../../src/auth/github.js";
+import { authorizationServerMetadata, protectedResourceMetadata } from "../../src/auth/metadata.js";
+import { createAuthService } from "../../src/auth/service.js";
+
+const BASE = "http://127.0.0.1:3000";
+const REDIRECT = "http://127.0.0.1:8765/callback";
+
+describe("oauth service", () => {
+  it("SPEC-28 defaults the GitHub token URL and allows a test stub", () => {
+    const defaults = loadConfig({ JWT_SECRET: "unit-test-jwt-secret" });
+    assert.equal(defaults.githubTokenUrl, "https://github.com/login/oauth/access_token");
+    assert.equal(defaults.githubAuthorizeUrl, "https://github.com/login/oauth/authorize");
+    assert.equal(defaults.githubUserUrl, "https://api.github.com/user");
+    assert.equal(defaults.signInConfigured, false);
+
+    const stubbed = loadConfig({
+      GITHUB_CLIENT_ID: "github-id-example",
+      GITHUB_CLIENT_SECRET: "github-secret-example",
+      GITHUB_TOKEN_URL: "http://127.0.0.1:9/access_token",
+      JWT_SECRET: "unit-test-jwt-secret",
+    });
+    assert.equal(stubbed.signInConfigured, true);
+    assert.equal(stubbed.githubTokenUrl, "http://127.0.0.1:9/access_token");
+  });
+
+  it("SPEC-12 stays unsigned-in when only one GitHub value is set", () => {
+    const config = loadConfig({
+      GITHUB_CLIENT_ID: "github-id-example",
+      JWT_SECRET: "unit-test-jwt-secret",
+    });
+    assert.equal(config.signInConfigured, false);
+  });
+
+  it("SPEC-16 and SPEC-17 describe the resource and the authorization server", () => {
+    const resource = protectedResourceMetadata(BASE);
+    assert.equal(resource.resource, `${BASE}/mcp`);
+    assert.deepEqual(resource.authorization_servers, [BASE]);
+    assert.deepEqual(resource.bearer_methods_supported, ["header"]);
+
+    const server = authorizationServerMetadata(BASE);
+    assert.equal(server.issuer, BASE);
+    assert.equal(server.authorization_endpoint, `${BASE}/oauth/authorize`);
+    assert.equal(server.token_endpoint, `${BASE}/oauth/token`);
+    assert.equal(server.registration_endpoint, `${BASE}/oauth/register`);
+    assert.deepEqual(server.code_challenge_methods_supported, ["S256"]);
+    assert.deepEqual(server.token_endpoint_auth_methods_supported, ["none"]);
+  });
+
+  it("SPEC-18 registers a public client and rejects a non-loopback http redirect", () => {
+    const auth = service();
+    const created = auth.register({
+      client_name: "playground",
+      redirect_uris: [REDIRECT],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.token_endpoint_auth_method, "none");
+    assert.equal(typeof created.body.client_id, "string");
+
+    const rejected = auth.register({
+      redirect_uris: ["http://example.com/cb"],
+      token_endpoint_auth_method: "none",
+    });
+    assert.equal(rejected.status, 400);
+  });
+
+  it("SPEC-19 rejects plain PKCE", () => {
+    const auth = service();
+    const started = auth.startAuthorize({
+      response_type: "code",
+      client_id: "cursor-public",
+      redirect_uri: REDIRECT,
+      code_challenge: "a".repeat(50),
+      code_challenge_method: "plain",
+      state: "client-state",
+    });
+    assert.equal(started.type, "redirect");
+    if (started.type === "redirect") {
+      const url = new URL(started.location);
+      assert.equal(url.searchParams.get("error"), "invalid_request");
+      assert.equal(url.searchParams.get("code"), null);
+    }
+  });
+
+  it("SPEC-19 SPEC-20 SPEC-21 SPEC-25 SPEC-26 issues our JWT from the public client id", async () => {
+    const auth = service();
+    const verifier = "b".repeat(50);
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const started = auth.startAuthorize({
+      response_type: "code",
+      client_id: "cursor-public",
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "client-state",
+      scope: "projects",
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(started.type, "redirect");
+    if (started.type !== "redirect") return;
+    const github = new URL(started.location);
+    assert.equal(github.searchParams.get("scope"), "read:user");
+    assert.match(github.searchParams.get("redirect_uri") ?? "", new RegExp(`${GITHUB_CALLBACK_PATH}$`));
+
+    const finished = auth.finishLogin(github.searchParams.get("state") ?? "", "4242");
+    assert.equal(finished.type, "redirect");
+    if (finished.type !== "redirect") return;
+    const back = new URL(finished.location);
+    assert.equal(back.searchParams.get("state"), "client-state");
+    const code = back.searchParams.get("code");
+    assert.ok(code);
+
+    const bad = await auth.exchangeToken({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: REDIRECT,
+      client_id: "cursor-public",
+      code_verifier: "c".repeat(50),
+    });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.error, "invalid_grant");
+    assert.equal("access_token" in bad.body, false);
+
+    const again = auth.startAuthorize({
+      response_type: "code",
+      client_id: "cursor-public",
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "client-state-2",
+    });
+    if (again.type !== "redirect") throw new Error("expected a redirect");
+    const second = auth.finishLogin(new URL(again.location).searchParams.get("state") ?? "", "4242");
+    if (second.type !== "redirect") throw new Error("expected a code");
+    const goodCode = new URL(second.location).searchParams.get("code");
+    const token = await auth.exchangeToken({
+      grant_type: "authorization_code",
+      code: goodCode ?? "",
+      redirect_uri: REDIRECT,
+      client_id: "cursor-public",
+      code_verifier: verifier,
+    });
+    assert.equal(token.status, 200);
+    assert.equal(token.body.expires_in, 900);
+    assert.equal(token.body.token_type, "Bearer");
+    const accessToken = token.body.access_token;
+    assert.equal(typeof accessToken, "string");
+    if (typeof accessToken !== "string") return;
+    const payload = JSON.parse(Buffer.from(accessToken.split(".")[1] ?? "", "base64url").toString("utf8")) as {
+      exp?: number;
+      iat?: number;
+      sub?: string;
+    };
+    assert.equal(payload.sub, "4242");
+    assert.ok(payload.exp != null && payload.iat != null);
+    assert.ok(payload.exp - payload.iat >= 14 * 60 && payload.exp - payload.iat <= 16 * 60);
+    const verified = await auth.verifyAccessToken(accessToken);
+    assert.equal(verified?.extra?.userId, "4242");
+
+    const refreshToken = token.body.refresh_token;
+    assert.equal(typeof refreshToken, "string");
+    const refreshed = await auth.exchangeToken({
+      grant_type: "refresh_token",
+      refresh_token: typeof refreshToken === "string" ? refreshToken : "",
+      client_id: "cursor-public",
+    });
+    assert.equal(refreshed.status, 200);
+    assert.equal(typeof refreshed.body.access_token, "string");
+    assert.notEqual(refreshed.body.access_token, accessToken);
+  });
+});
+
+function service() {
+  return createAuthService(
+    loadConfig({
+      PUBLIC_BASE_URL: BASE,
+      GITHUB_CLIENT_ID: "github-id-example",
+      GITHUB_CLIENT_SECRET: "github-secret-example",
+      GITHUB_AUTHORIZE_URL: "https://github.example/authorize",
+      OAUTH_PUBLIC_CLIENT_ID: "cursor-public",
+      JWT_SECRET: "unit-test-jwt-secret",
+    }),
+  );
+}
