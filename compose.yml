@@ -1,0 +1,13 @@
+# Same command the image runs: node dist/index.js.
+# The automated e2e test starts that entrypoint on the host.
+# This file is the container way to run it.
+services:
+  mcp:
+    build: .
+    image: furniture-catalog-mcp:local
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      PUBLIC_BASE_URL: "http://127.0.0.1:3000"
