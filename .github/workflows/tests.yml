@@ -19,6 +19,17 @@ jobs:
           echo "Pull request title must be a conventional commit."
           printf 'Got: %s\n' "$PR_TITLE"
           exit 1
+      - name: Branch name
+        env:
+          PR_BRANCH: ${{ github.head_ref }}
+        run: |
+          pattern='^(feature|bugfix)/'
+          if printf '%s\n' "$PR_BRANCH" | grep -Eq "$pattern"; then
+            exit 0
+          fi
+          echo "Pull request branch must start with feature/ or bugfix/."
+          printf 'Got: %s\n' "$PR_BRANCH"
+          exit 1
 
   lint:
     runs-on: ubuntu-latest
