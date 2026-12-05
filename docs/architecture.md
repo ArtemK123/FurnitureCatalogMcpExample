@@ -49,6 +49,8 @@ Registrations, authorization codes, refresh tokens, and the JWT signing key (whe
 
 ## AWS shape
 
+`infra/bootstrap` is the account setup. It creates the state bucket, the GitHub OIDC provider for `https://token.actions.githubusercontent.com`, and the role `furniture-catalog-mcp-gha`. The trust policy allows one subject, `repo:<owner>@<owner id>/<repo>@<repo id>:*`, because the token for this repo carries those ids and not the name-only form. Owner id and repository id are variables. Outputs are the role ARN and the state bucket name. The role can read and write that bucket and apply the EC2 stack. It is not an administrator. An identity that can create IAM and S3 has to apply this once. On a new account, init with `-backend=false`, apply, put the bucket name in `backend.hcl`, then migrate the state into the bucket.
+
 `infra/terraform` is one stack, selected by `environment` (`stage` or `prod`). Each value is its own `t4g.small`. State is split into `stage/terraform.tfstate` and `prod/terraform.tfstate`, so the two copies do not share a state file.
 
 - Name tags: `furniture-catalog-mcp-stage` and `furniture-catalog-mcp-prod`.
@@ -56,13 +58,15 @@ Registrations, authorization codes, refresh tokens, and the JWT signing key (whe
 - The default VPC and one of its default subnets, with a public IP.
 - Security group: 80 and 443 from anywhere. Port 22 stays closed unless `allowed_ssh_cidr` is set.
 - Root volume gp3, 20 GB. IMDSv2 required (`http_tokens = required`).
-- User-data installs Docker and enables it. It does not copy this app, does not start a container, and does not contain secrets.
+- User-data installs Docker and Caddy. It clones the public repo, builds the Dockerfile for arm64, and runs that image. The process is `node dist/index.js`. `PUBLIC_BASE_URL` is `https://<public-ip-with-dashes>.sslip.io`. GitHub client id and secret are not set.
+- Caddy listens on 80 and 443. It redirects HTTP to HTTPS and gets a Let's Encrypt certificate for that sslip.io name. A public CA will not issue one for `*.compute-1.amazonaws.com`.
+- A user-data change replaces the instance. The public IP changes, so the sslip.io name changes with it. The README links have to move with that name.
 
 Stage deploys when changes land on `main` (`.github/workflows/deploy-stage.yml`). Prod deploys only from the manual workflow `.github/workflows/deploy-prod.yml`. The public links are in the README.
 
-The Node process listens on port 3000. Terraform opens 80 and 443 so I can put a TLS proxy in front later. The proxy and the container are a manual step after `apply`.
+The Node process listens on port 3000, bound to localhost on the host. Caddy is the public listener.
 
-Outputs are `public_ip`, `public_dns`, `instance_id`, `environment`, and `name`.
+Outputs are `public_ip`, `public_dns`, `https_origin`, `mcp_url`, `instance_id`, `environment`, and `name`.
 
 ## Tests
 
