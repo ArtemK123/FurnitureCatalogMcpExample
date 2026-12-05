@@ -116,22 +116,7 @@ resource "aws_iam_role_policy" "deploy" {
         Sid    = "PlaygroundInstances"
         Effect = "Allow"
         Action = [
-          "ec2:DescribeImages",
-          "ec2:DescribeVpcs",
-          "ec2:DescribeSubnets",
-          "ec2:DescribeSecurityGroups",
-          "ec2:DescribeSecurityGroupRules",
-          "ec2:DescribeInstances",
-          "ec2:DescribeInstanceAttribute",
-          "ec2:DescribeInstanceCreditSpecifications",
-          "ec2:DescribeInstanceTypes",
-          "ec2:DescribeVolumes",
-          "ec2:DescribeVolumeAttribute",
-          "ec2:DescribeVolumeStatus",
-          "ec2:DescribeNetworkInterfaces",
-          "ec2:DescribeTags",
-          "ec2:DescribeAvailabilityZones",
-          "ec2:DescribeAccountAttributes",
+          "ec2:Describe*",
           "ec2:CreateSecurityGroup",
           "ec2:DeleteSecurityGroup",
           "ec2:AuthorizeSecurityGroupIngress",
