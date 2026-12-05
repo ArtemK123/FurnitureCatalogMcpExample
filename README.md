@@ -98,7 +98,7 @@ In MCP settings, add a remote server:
 }
 ```
 
-Use the public HTTPS URL once the process is on a host. Search and product detail work with no token. A project tool, when GitHub login is configured, answers `401` with `WWW-Authenticate` pointing at the protected-resource metadata. That is the signal a remote MCP host uses to start OAuth. If a host only looks for that `401` on the very first connection, it will stay anonymous and search will still work. The discovery URLs are on the same origin either way.
+The hosted stage and prod URLs are in the environments table below. Search and product detail work with no token. A project tool, when GitHub login is configured, answers `401` with `WWW-Authenticate` pointing at the protected-resource metadata. That is the signal a remote MCP host uses to start OAuth. If a host only looks for that `401` on the very first connection, it will stay anonymous and search will still work. The discovery URLs are on the same origin either way.
 
 Send `Accept: application/json, text/event-stream` if you are calling `/mcp` yourself.
 
@@ -128,16 +128,16 @@ Projects are keyed by that GitHub user id. They reset when the process restarts.
 
 ## Environments
 
-Stage and prod are the two running environments. Stage deploys when changes land on `main`. Prod deploys only from the manual workflow.
+Stage and prod are the two running environments. Stage deploys when changes land on `main`. Prod deploys only from the manual workflow. Each origin is the instance public IP on sslip.io, with a Let's Encrypt certificate. HTTP redirects to HTTPS.
 
 | Environment | Origin | MCP |
 | --- | --- | --- |
-| stage | http://ec2-3-236-221-125.compute-1.amazonaws.com | http://ec2-3-236-221-125.compute-1.amazonaws.com/mcp |
-| prod | http://ec2-34-239-180-38.compute-1.amazonaws.com | http://ec2-34-239-180-38.compute-1.amazonaws.com/mcp |
+| stage | https://13-220-16-70.sslip.io | https://13-220-16-70.sslip.io/mcp |
+| prod | https://34-204-176-2.sslip.io | https://34-204-176-2.sslip.io/mcp |
 
 ## Terraform
 
-One stack under [infra/terraform](infra/terraform), selected by `environment` (`stage` or `prod`). Each one is a `t4g.small` in the default VPC. User-data installs Docker and nothing else. Names and state do not collide: `furniture-catalog-mcp-stage` and `furniture-catalog-mcp-prod`, with state keys `stage/terraform.tfstate` and `prod/terraform.tfstate`.
+One stack under [infra/terraform](infra/terraform), selected by `environment` (`stage` or `prod`). Each one is a `t4g.small` in the default VPC. User-data installs Docker and Caddy, builds the public image, and serves HTTPS. Names and state do not collide: `furniture-catalog-mcp-stage` and `furniture-catalog-mcp-prod`, with state keys `stage/terraform.tfstate` and `prod/terraform.tfstate`.
 
 `.github/workflows/deploy-stage.yml` applies stage on every push to `main`, and can also be started by hand. `.github/workflows/deploy-prod.yml` applies prod only from `workflow_dispatch`. Both assume `furniture-catalog-mcp-gha` through GitHub OIDC.
 
@@ -150,8 +150,10 @@ AWS_PROFILE=catalog-desk terraform -chdir=infra/terraform apply -var=environment
 
 Prod uses `backend-prod.hcl` and `-var=environment=prod`.
 
+The state bucket, the GitHub OIDC provider, and `furniture-catalog-mcp-gha` are `infra/bootstrap`. Apply that first with an identity that can create IAM and S3. The trust subject is `repo:<owner>@<owner id>/<repo>@<repo id>:*`. Those ids are variables on that stack. The workflows assume the role ARN this stack outputs. They do not use long-lived access keys.
+
 Port 22 stays closed unless you set `allowed_ssh_cidr`. `key_name` is optional. State files, `*.tfvars`, and `*.pem` are gitignored.
 
-After apply, the instance has Docker and open ports 80 and 443. I still have to run the container and put TLS in front of port 3000. Set `PUBLIC_BASE_URL` to that HTTPS origin before creating the GitHub OAuth app.
+After apply, user-data builds this repo's image and starts `node dist/index.js`. Caddy terminates TLS for the sslip.io origin above and redirects HTTP to HTTPS. `PUBLIC_BASE_URL` is that HTTPS origin. GitHub client id and secret stay unset, so search works and project tools say sign-in is not configured. A user-data change replaces the instance and the sslip.io name changes with the new public IP.
 
 More detail is in [docs/architecture.md](docs/architecture.md).
