@@ -1,9 +1,10 @@
 import { Pool, type PoolClient } from "pg";
+import type { ClientRepository } from "../auth/client-store.js";
 import type { RefreshRepository, RefreshSession } from "../auth/refresh-store.js";
 import { cloneItem, lineKey, type ProjectItem, type ProjectOption, type ProjectRepository } from "../projects/store.js";
 import type { AppDatabase } from "./memory.js";
 
-const SCHEMA_SQL = `
+export const databaseSchemaSql = `
 CREATE TABLE IF NOT EXISTS project_lines (
   user_id text NOT NULL,
   product_id text NOT NULL,
@@ -30,6 +31,12 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   revoked_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS refresh_tokens_family_idx ON refresh_tokens (family_id);
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id text PRIMARY KEY,
+  client_name text,
+  redirect_uris jsonb NOT NULL,
+  expires_at timestamptz NOT NULL
+);
 `;
 
 type ProjectRow = {
@@ -78,10 +85,13 @@ export async function createPostgresDatabase(databaseUrl: string): Promise<AppDa
     await pool.end().catch(() => undefined);
     throw new Error("Postgres did not accept a connection.");
   }
-  await pool.query(SCHEMA_SQL);
+  await pool.query(databaseSchemaSql);
   return {
     projects: createProjectRepository(pool),
     refreshTokens: createRefreshRepository(pool),
+    oauthClients: createOauthClientRepository({
+      query: (text, values) => pool.query(text, values),
+    }),
     close: () => pool.end(),
   };
 }
@@ -114,6 +124,55 @@ function createProjectRepository(pool: Pool): ProjectRepository {
       return result.rows.map(rowToItem);
     },
   };
+}
+
+type Sql = {
+  query: (text: string, values?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>;
+};
+
+type ClientRow = {
+  client_id: string;
+  client_name: string | null;
+  redirect_uris: unknown;
+  expires_at: Date | string;
+};
+
+export function createOauthClientRepository(db: Sql): ClientRepository {
+  return {
+    async save(client) {
+      await db.query(
+        `INSERT INTO oauth_clients (client_id, client_name, redirect_uris, expires_at)
+         VALUES ($1, $2, $3::jsonb, $4)`,
+        [client.clientId, client.clientName, JSON.stringify(client.redirectUris), new Date(client.expiresAt)],
+      );
+    },
+    async find(clientId) {
+      const result = await db.query(
+        `SELECT client_id, client_name, redirect_uris, expires_at
+         FROM oauth_clients WHERE client_id = $1`,
+        [clientId],
+      );
+      const raw = result.rows[0];
+      if (!raw) return null;
+      const row = raw as ClientRow;
+      const redirectUris = readRedirectUris(row.redirect_uris);
+      const expiresAt = readTime(row.expires_at);
+      if (!redirectUris || expiresAt == null || typeof row.client_id !== "string") return null;
+      const clientName = row.client_name == null ? null : String(row.client_name);
+      return { clientId: row.client_id, clientName, redirectUris, expiresAt };
+    },
+  };
+}
+
+function readRedirectUris(value: unknown): string[] | null {
+  const parsed = typeof value === "string" ? safeJson(value) : value;
+  if (!Array.isArray(parsed) || parsed.length < 1 || parsed.some((item) => typeof item !== "string")) return null;
+  return parsed as string[];
+}
+
+function readTime(value: unknown): number | null {
+  const time = value instanceof Date ? value.getTime() : typeof value === "string" ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(time) ? time : null;
 }
 
 function createRefreshRepository(pool: Pool): RefreshRepository {

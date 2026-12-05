@@ -241,24 +241,64 @@ describe("configured playground", { timeout: 90_000 }, () => {
       method: "S256",
       challenge: createHash("sha256").update("d".repeat(50)).digest("base64url"),
     });
-    const consent = await fetch(url, { redirect: "manual" });
-    assert.equal(consent.status, 200);
-    const html = await consent.text();
-    assert.match(html, /e2e-public-client/);
-    assert.match(html, /127\.0\.0\.1:8765\/callback/);
-    assert.match(html, /projects/);
-    const state = /name="state" value="([^"]+)"/.exec(html)?.[1] ?? "";
-    const response = await fetch(new URL("/oauth/consent", baseUrl), {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ state, decision: "allow" }),
-      redirect: "manual",
-    });
-    assert.equal(response.status, 302);
-    const location = response.headers.get("location") ?? "";
+    const approved = await approveConsent(baseUrl, url);
+    assert.match(approved.html, /e2e-public-client/);
+    assert.match(approved.html, /127\.0\.0\.1:8765\/callback/);
+    assert.match(approved.html, /projects/);
+    assert.match(approved.html, /read:user/);
+    const location = approved.location;
     assert.match(location, /\/authorize/);
     assert.match(new URL(location).searchParams.get("redirect_uri") ?? "", /\/oauth\/github\/callback$/);
     assert.equal(new URL(location).searchParams.get("scope"), "read:user");
+    assert.notEqual(new URL(location).searchParams.get("state"), approved.formState);
+  });
+
+  it("rejects consent approval without the browser cookie", async () => {
+    const url = authorizeUrl(baseUrl, "e2e-public-client", {
+      method: "S256",
+      challenge: createHash("sha256").update("p".repeat(50)).digest("base64url"),
+    });
+    const consent = await fetch(url, { redirect: "manual" });
+    assert.equal(consent.status, 200);
+    const html = await consent.text();
+    assert.match(html, /read:user/);
+    const state = /name="state" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const response = await fetch(new URL("/oauth/consent", baseUrl), {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: new URL(baseUrl).origin,
+      },
+      body: new URLSearchParams({ state, decision: "allow" }),
+      redirect: "manual",
+    });
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.get("location"), null);
+    const body = (await response.json()) as { error?: string };
+    assert.equal(body.error, "invalid_request");
+  });
+
+  it("rejects a cross-site consent post", async () => {
+    const url = authorizeUrl(baseUrl, "e2e-public-client", {
+      method: "S256",
+      challenge: createHash("sha256").update("q".repeat(50)).digest("base64url"),
+    });
+    const consent = await fetch(url, { redirect: "manual" });
+    assert.equal(consent.status, 200);
+    const html = await consent.text();
+    const state = /name="state" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const response = await fetch(new URL("/oauth/consent", baseUrl), {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: "https://evil.example",
+        cookie: browserCookie(consent),
+      },
+      body: new URLSearchParams({ state, decision: "allow" }),
+      redirect: "manual",
+    });
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.get("location"), null);
   });
 
   it("SPEC-07 SPEC-08 SPEC-09 SPEC-10 SPEC-14 SPEC-20 SPEC-25 SPEC-26 SPEC-28 signs in and totals a project", async () => {
@@ -564,6 +604,45 @@ function authorizeUrl(
   return url;
 }
 
+function browserCookie(response: Response): string {
+  const lines = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : [];
+  const raw = lines.find((line) => line.startsWith("oauth_browser=")) ?? response.headers.get("set-cookie") ?? "";
+  assert.match(raw, /oauth_browser=/);
+  assert.match(raw, /SameSite=Lax/);
+  assert.match(raw, /HttpOnly/);
+  const pair = /^oauth_browser=[^;]*/.exec(raw)?.[0] ?? "";
+  assert.ok(pair);
+  return pair;
+}
+
+async function approveConsent(
+  baseUrl: string,
+  authorize: URL,
+): Promise<{ html: string; location: string; cookie: string; formState: string }> {
+  const consent = await fetch(authorize, { redirect: "manual" });
+  assert.equal(consent.status, 200);
+  assert.match(consent.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+  assert.equal(consent.headers.get("x-frame-options"), "DENY");
+  const html = await consent.text();
+  const cookie = browserCookie(consent);
+  const formState = /name="state" value="([^"]+)"/.exec(html)?.[1] ?? "";
+  assert.ok(formState);
+  const response = await fetch(new URL("/oauth/consent", baseUrl), {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: new URL(baseUrl).origin,
+      cookie,
+    },
+    body: new URLSearchParams({ state: formState, decision: "allow" }),
+    redirect: "manual",
+  });
+  assert.equal(response.status, 302);
+  const location = response.headers.get("location") ?? "";
+  assert.notEqual(new URL(location).searchParams.get("state"), formState);
+  return { html, location, cookie, formState };
+}
+
 async function login(
   baseUrl: string,
   oauthClientId: string,
@@ -580,21 +659,11 @@ async function login(
   url.searchParams.set("state", state);
   url.searchParams.set("resource", `${baseUrl}/mcp`);
 
-  const consent = await fetch(url, { redirect: "manual" });
-  assert.equal(consent.status, 200);
-  const html = await consent.text();
-  assert.match(html, /projects/);
-  assert.match(html, /127\.0\.0\.1:8765\/callback/);
-  const consentState = /name="state" value="([^"]+)"/.exec(html)?.[1] ?? "";
-  assert.ok(consentState);
-  const toIdp = await fetch(new URL("/oauth/consent", baseUrl), {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ state: consentState, decision: "allow" }),
-    redirect: "manual",
-  });
-  assert.equal(toIdp.status, 302);
-  const idp = toIdp.headers.get("location");
+  const approved = await approveConsent(baseUrl, url);
+  assert.match(approved.html, /projects/);
+  assert.match(approved.html, /read:user/);
+  assert.match(approved.html, /127\.0\.0\.1:8765\/callback/);
+  const idp = approved.location;
   assert.ok(idp);
   const idpUrl = new URL(idp);
   assert.equal(idpUrl.pathname, "/authorize");
@@ -606,7 +675,7 @@ async function login(
   assert.ok(callback);
   assert.match(callback, /\/oauth\/github\/callback/);
 
-  const back = await fetch(callback, { redirect: "manual" });
+  const back = await fetch(callback, { redirect: "manual", headers: { cookie: approved.cookie } });
   assert.equal(back.status, 302);
   const client = new URL(back.headers.get("location") ?? "http://127.0.0.1/missing");
   assert.equal(client.searchParams.get("state"), state);

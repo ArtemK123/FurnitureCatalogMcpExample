@@ -30,7 +30,7 @@ The same process is the resource server and a thin authorization server.
 1. A caller reads RFC 9728 metadata, then RFC 8414 metadata.
 2. It registers with RFC 7591, or it uses `OAUTH_PUBLIC_CLIENT_ID` if registration is awkward (SPEC-21).
 3. It sends the browser to `/oauth/authorize` with PKCE S256 and `resource` set to this server's MCP URL.
-4. I show a consent page that names the client, the redirect URL, and the `projects` scope. A confirm POST sends the browser to GitHub with `read:user` and `redirect_uri` set to `/oauth/github/callback` (SPEC-25).
+4. I show a consent page that names the client, the redirect URL, the `projects` scope, and GitHub's `read:user` scope. The page sets a SameSite=Lax cookie and refuses to be framed. A confirm POST from that browser sends it to GitHub with `read:user` and `redirect_uri` set to `/oauth/github/callback` (SPEC-25). I create the GitHub state only after that approval.
 5. GitHub comes back with a code. I exchange that code at the configured token URL, read the numeric user id and the login, and drop the GitHub access token before I return (SPEC-20). The token is a local in `exchangeGithubCode` and is not stored. The JWT carries `sub` and `login`. Project tools echo both.
 6. I redirect back to the caller with my own code and `iss`.
 7. `POST /oauth/token` checks the PKCE verifier and `resource`, then returns an HS256 JWT that lasts about 15 minutes, plus a refresh token. The refresh token's family is in Postgres when `DATABASE_URL` is set.
@@ -41,7 +41,7 @@ GitHub's authorize, token, and user URLs are environment variables (SPEC-28). Pr
 
 I don't log authorization codes or tokens. Discovery responses and the token response use the public origin from `PUBLIC_BASE_URL`, so that value has to be the HTTPS origin once this is on a real host. The GitHub OAuth app is created after that URL exists. The callback is `https://<host>/oauth/github/callback`.
 
-Registrations and authorization codes live in memory. A dynamic registration expires after seven days. Refresh-token families live in Postgres with the project lines, one database on the instance, and they survive a process restart. Reuse of a rotated refresh token revokes that family. `JWT_SECRET` is required. The process does not invent a signing key. Access tokens keep working until they expire. `POST /oauth/register` and `POST /mcp` are rate limited in this process.
+Dynamic client registrations and refresh-token families live in Postgres with the project lines when `DATABASE_URL` is set, one database on the instance, and they survive a process restart. Authorization codes live in memory. A dynamic registration expires after seven days. Reuse of a rotated refresh token revokes that family. `JWT_SECRET` is required. The process does not invent a signing key. Access tokens keep working until they expire. `POST /oauth/register` and `POST /mcp` are rate limited in this process.
 
 ## Projects
 

@@ -1,3 +1,4 @@
+import type { ClientRepository, StoredClient } from "../auth/client-store.js";
 import type { RefreshRepository, RefreshSession } from "../auth/refresh-store.js";
 import { cloneItem, type ProjectItem, type ProjectRepository } from "../projects/store.js";
 
@@ -9,14 +10,17 @@ type SavedRefresh = RefreshSession & {
 export type AppDatabase = {
   projects: ProjectRepository;
   refreshTokens: RefreshRepository;
+  oauthClients: ClientRepository;
   close(): Promise<void>;
 };
 
 // Shared maps stand in for Postgres when DATABASE_URL is unset. A second store
-// built from the same database sees the rows, which is the restart check.
+// built from the same database sees project lines, refresh tokens, and dynamic
+// clients, which is the restart check.
 export function createMemoryDatabase(): AppDatabase {
   const users = new Map<string, Map<string, ProjectItem>>();
   const refreshes = new Map<string, SavedRefresh>();
+  const clients = new Map<string, StoredClient>();
 
   const projects: ProjectRepository = {
     async mutate(userId, run) {
@@ -63,9 +67,31 @@ export function createMemoryDatabase(): AppDatabase {
     },
   };
 
+  const oauthClients: ClientRepository = {
+    async save(client) {
+      clients.set(client.clientId, {
+        clientId: client.clientId,
+        clientName: client.clientName,
+        redirectUris: [...client.redirectUris],
+        expiresAt: client.expiresAt,
+      });
+    },
+    async find(clientId) {
+      const row = clients.get(clientId);
+      if (!row) return null;
+      return {
+        clientId: row.clientId,
+        clientName: row.clientName,
+        redirectUris: [...row.redirectUris],
+        expiresAt: row.expiresAt,
+      };
+    },
+  };
+
   return {
     projects,
     refreshTokens,
+    oauthClients,
     async close() {
       // The maps belong to this object. Closing does not drop them for an in-flight test.
     },

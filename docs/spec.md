@@ -187,13 +187,13 @@ This process is the authorization server. GitHub is only the login identity prov
 
 Success is `201` with `client_id`, `redirect_uris`, `grant_types`, `response_types: ["code"]`, and `token_endpoint_auth_method: "none"`.
 
-Registrations live in memory. A dynamic client expires after seven days, the same horizon as a refresh token, and an expired client is rejected. The configured `OAUTH_PUBLIC_CLIENT_ID` does not expire. A restart drops registrations. `POST /oauth/register` allows 30 calls per IP per 10 minutes. `POST /mcp` allows 300 calls per IP per minute. The 429 body is `{ "error": "too_many_requests", "error_description": "Slow down and try again." }`. Counts reset when the process restarts. `X-Forwarded-For` is used only when `TRUST_CADDY_FORWARDED_FOR=1`.
+Dynamic clients are stored with the project lines and refresh-token families. When `DATABASE_URL` is set, that store is Postgres, so a `pub_…` registration survives a process restart. A dynamic client expires after seven days, the same horizon as a refresh token, and an expired client is rejected. The configured `OAUTH_PUBLIC_CLIENT_ID` does not expire. Without `DATABASE_URL`, registrations stay in this process, which is what the tests use. `POST /oauth/register` allows 30 calls per IP per 10 minutes. `POST /mcp` allows 300 calls per IP per minute. The 429 body is `{ "error": "too_many_requests", "error_description": "Slow down and try again." }`. Counts reset when the process restarts. `X-Forwarded-For` is used only when `TRUST_CADDY_FORWARDED_FOR=1`.
 
 ### SPEC-19 PKCE S256
 
 `/oauth/authorize` requires `response_type=code`, `code_challenge`, and `code_challenge_method=S256`. `plain` or a missing challenge redirects back with `error=invalid_request` when the redirect URL is one I already trust. Otherwise I return 400 and do not redirect.
 
-When the request is valid, I do not send the browser to GitHub yet. I return a page that names the client, the redirect URL, and the `projects` scope. A POST to `/oauth/consent` with `decision=allow` continues to GitHub. Decline redirects back with `access_denied`. PKCE and the caller's `state` are unchanged.
+When the request is valid, I do not send the browser to GitHub yet. I return a page that names the client, the redirect URL, the `projects` scope, and the GitHub scope `read:user`. That response sets `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, and it sets a `SameSite=Lax` cookie that binds this browser to the attempt. I do not create the state I will send to GitHub until the user approves. A POST to `/oauth/consent` with `decision=allow` has to present that cookie and a matching `Origin` (or same-site Fetch Metadata). Only then do I continue to GitHub. A missing cookie or a cross-site Origin is rejected and does not redirect to GitHub. Decline redirects back with `access_denied` when the same cookie and origin check pass. The GitHub callback checks the same cookie. PKCE and the caller's `state` are unchanged.
 
 The token request must send `code_verifier`. I check `BASE64URL(SHA256(verifier))` against the challenge. A mismatch is `invalid_grant` and the code is burned.
 
@@ -227,7 +227,7 @@ The authorization redirect, including errors, adds `iss` set to the issuer (RFC 
 
 ### SPEC-26 Refresh tokens
 
-`grant_type=refresh_token` rotates the refresh token and returns a new JWT. Refresh tokens last up to seven days. When `DATABASE_URL` is set they live in Postgres and survive a process restart. Access tokens stay JWTs signed by `JWT_SECRET`. Presenting a refresh token that was already rotated returns `invalid_grant` and revokes the rest of that family, including the successor.
+`grant_type=refresh_token` rotates the refresh token and returns a new JWT. Refresh tokens last up to seven days. When `DATABASE_URL` is set they live in Postgres and survive a process restart. The dynamic client is stored in that same database, so refreshing a `pub_…` client still works after a process restart. Access tokens stay JWTs signed by `JWT_SECRET`. Presenting a refresh token that was already rotated returns `invalid_grant` and revokes the rest of that family, including the successor.
 
 ### SPEC-28 GitHub URLs are configuration
 

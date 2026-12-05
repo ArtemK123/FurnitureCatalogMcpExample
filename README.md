@@ -112,7 +112,7 @@ This process is both the MCP server and a small OAuth 2.1 authorization server. 
 1. The caller reads `/.well-known/oauth-protected-resource`, then `/.well-known/oauth-authorization-server`.
 2. It registers at `POST /oauth/register`, or it reuses `OAUTH_PUBLIC_CLIENT_ID`.
 3. It opens `/oauth/authorize` with a PKCE S256 challenge and `resource` set to this server's `/mcp` URL.
-4. I show a consent page that names the client, the redirect URL, and the `projects` scope. Continue posts that page, and only then do I send the browser to GitHub for `read:user`.
+4. I show a consent page that names the client, the redirect URL, the `projects` scope, and GitHub's `read:user` scope. The page cannot be framed. Continue posts that page from this site, with the cookie set when the page was rendered, and only then do I send the browser to GitHub for `read:user`.
 5. GitHub returns to `/oauth/github/callback`.
 6. I trade GitHub's code for a numeric user id and a login, forget GitHub's access token, and redirect back with a code of my own. That redirect includes `iss`.
 7. The caller posts that code, the PKCE verifier, and the same `resource` to `/oauth/token`.
@@ -127,9 +127,9 @@ https://<that-host>/oauth/github/callback
 
 I don't put a client secret in the repo. Put the id and secret in the environment. If they are missing, project tools explain that sign-in is not configured, and search still works.
 
-Projects are keyed by that GitHub user id. With `DATABASE_URL` set, the lines live in Postgres: quantity and the first snapshotted unit price stay across a process restart. Adding the same variant again increases the quantity and keeps that first price. The same database holds refresh-token families. Without `DATABASE_URL`, both stay in this process, which is how the unit tests and the end-to-end test run.
+Projects are keyed by that GitHub user id. With `DATABASE_URL` set, the lines live in Postgres: quantity and the first snapshotted unit price stay across a process restart. Adding the same variant again increases the quantity and keeps that first price. The same database holds refresh-token families and dynamic client registrations. Without `DATABASE_URL`, the lines, refresh tokens, and dynamic clients stay in this process, which is how the unit tests and the end-to-end test run.
 
-`POST /oauth/register` allows 30 registrations per IP per 10 minutes. `POST /mcp` allows 300 posts per IP per minute. Past that I answer `429` with a short JSON body. The counts live in this process and reset on restart. A registered client expires after seven days. The configured public client id does not.
+`POST /oauth/register` allows 30 registrations per IP per 10 minutes. `POST /mcp` allows 300 posts per IP per minute. Past that I answer `429` with a short JSON body. The counts live in this process and reset on restart. A registered client expires after seven days and, with `DATABASE_URL` set, survives a process restart. The configured public client id does not expire.
 
 Search results and project results include `structuredContent` plus the same JSON as text. `get_furniture` and `project_remove` need an id or a handle in the tool schema.
 

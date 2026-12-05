@@ -1,23 +1,23 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { createMemoryDatabase } from "../db/memory.js";
 import { mcpResource, type AppConfig } from "../config.js";
+import type { ClientRepository } from "./client-store.js";
 import { consentPage } from "./consent.js";
-import { githubCallbackUrl } from "./github.js";
+import { GITHUB_LOGIN_SCOPE, githubCallbackUrl } from "./github.js";
 import { readAccessToken, signAccessToken } from "./jwt.js";
 import { isS256Challenge, verifyPkce } from "./pkce.js";
 import type { RefreshRepository } from "./refresh-store.js";
 import { ACCOUNT_TTL_MS } from "./ttl.js";
 
 const CODE_TTL_MS = 60_000;
-const LOGIN_TTL_MS = 10 * 60_000;
+export const LOGIN_TTL_MS = 10 * 60_000;
 
 type ClientRecord = {
   clientId: string;
   clientName?: string;
   redirectUris: string[];
   flexibleRedirects: boolean;
-  createdAt: number;
   expiresAt: number | null;
 };
 
@@ -27,6 +27,7 @@ type LoginTxn = {
   codeChallenge: string;
   clientState: string;
   resource: string;
+  browserToken: string;
   expiresAt: number;
 };
 
@@ -42,60 +43,68 @@ type AuthCode = {
 
 export type JsonResult = { type: "json"; status: number; body: Record<string, unknown> };
 export type RedirectResult = { type: "redirect"; location: string };
-export type HtmlResult = { type: "html"; status: number; body: string };
+export type HtmlResult = { type: "html"; status: number; body: string; browserToken: string };
 export type StartResult = JsonResult | RedirectResult | HtmlResult;
 
+export type BrowserProof = {
+  browserToken: string | undefined;
+  originOk: boolean;
+};
+
 export type AuthService = {
-  register(body: unknown): JsonResult;
-  startAuthorize(query: Record<string, string | undefined>): StartResult;
-  confirmConsent(state: string): StartResult;
-  denyConsent(state: string): StartResult;
-  finishLogin(state: string, user: { userId: string; login: string }): StartResult;
-  denyLogin(state: string): StartResult;
-  failLogin(state: string): StartResult;
+  register(body: unknown): Promise<JsonResult>;
+  startAuthorize(query: Record<string, string | undefined>): Promise<StartResult>;
+  confirmConsent(state: string, proof: BrowserProof): StartResult;
+  denyConsent(state: string, proof: BrowserProof): StartResult;
+  beginCallback(state: string, browserToken: string | undefined): JsonResult | null;
+  finishLogin(state: string, user: { userId: string; login: string }, browserToken: string | undefined): StartResult;
+  denyLogin(state: string, browserToken: string | undefined): StartResult;
+  failLogin(state: string, browserToken: string | undefined): StartResult;
   exchangeToken(body: Record<string, string | undefined>): Promise<JsonResult>;
   verifyAccessToken(token: string): Promise<AuthInfo | null>;
 };
 
 export type AuthOptions = {
   refreshTokens?: RefreshRepository;
+  clients?: ClientRepository;
   now?: () => number;
 };
 
 export function createAuthService(config: AppConfig, options: AuthOptions = {}): AuthService {
-  const refreshTokens = options.refreshTokens ?? createMemoryDatabase().refreshTokens;
+  const stored = repositories(options);
+  const refreshTokens = stored.refreshTokens;
+  const clients = stored.clients;
   const now = options.now ?? Date.now;
-  const registrations = new Map<string, ClientRecord>();
+  const pending = new Map<string, LoginTxn>();
   const logins = new Map<string, LoginTxn>();
   const codes = new Map<string, AuthCode>();
-
-  if (config.publicClientId) {
-    registrations.set(config.publicClientId, {
-      clientId: config.publicClientId,
-      redirectUris: config.publicClientRedirectUris,
-      flexibleRedirects: config.publicClientRedirectUris.length === 0,
-      createdAt: Math.floor(now() / 1000),
-      expiresAt: null,
-    });
-  }
+  const publicRecord: ClientRecord | undefined = config.publicClientId
+    ? {
+        clientId: config.publicClientId,
+        redirectUris: config.publicClientRedirectUris,
+        flexibleRedirects: config.publicClientRedirectUris.length === 0,
+        expiresAt: null,
+      }
+    : undefined;
 
   function sweep(): void {
     const at = now();
-    for (const [key, client] of registrations) {
-      if (client.expiresAt != null && client.expiresAt <= at) registrations.delete(key);
-    }
+    for (const [key, txn] of pending) if (txn.expiresAt <= at) pending.delete(key);
     for (const [key, txn] of logins) if (txn.expiresAt <= at) logins.delete(key);
     for (const [key, code] of codes) if (code.expiresAt <= at) codes.delete(key);
   }
 
-  function clientById(clientId: string): ClientRecord | undefined {
-    const client = registrations.get(clientId);
-    if (!client) return undefined;
-    if (client.expiresAt != null && client.expiresAt <= now()) {
-      registrations.delete(clientId);
-      return undefined;
-    }
-    return client;
+  async function clientById(clientId: string): Promise<ClientRecord | undefined> {
+    if (publicRecord && clientId === publicRecord.clientId) return publicRecord;
+    const storedClient = await clients.find(clientId);
+    if (!storedClient || storedClient.expiresAt <= now()) return undefined;
+    return {
+      clientId: storedClient.clientId,
+      ...(storedClient.clientName ? { clientName: storedClient.clientName } : {}),
+      redirectUris: storedClient.redirectUris,
+      flexibleRedirects: false,
+      expiresAt: storedClient.expiresAt,
+    };
   }
 
   function redirectAllowed(client: ClientRecord, redirectUri: string): boolean {
@@ -110,8 +119,25 @@ export function createAuthService(config: AppConfig, options: AuthOptions = {}):
     };
   }
 
+  function findPending(state: string): LoginTxn | JsonResult {
+    sweep();
+    const txn = pending.get(state);
+    if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
+    return txn;
+  }
+
+  function findLogin(state: string, browserToken: string | undefined): LoginTxn | JsonResult {
+    sweep();
+    const txn = logins.get(state);
+    if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
+    if (!browserOk(txn.browserToken, browserToken)) {
+      return json(400, "invalid_request", "This login attempt does not match this browser.");
+    }
+    return txn;
+  }
+
   return {
-    register(body) {
+    async register(body) {
       sweep();
       if (!isRecord(body)) {
         return json(400, "invalid_client_metadata", "Registration body must be a JSON object.");
@@ -135,15 +161,13 @@ export function createAuthService(config: AppConfig, options: AuthOptions = {}):
       if (responses && (responses.length !== 1 || responses[0] !== "code")) {
         return json(400, "invalid_client_metadata", "The only response type is code.");
       }
-      const clientName = typeof body.client_name === "string" ? body.client_name.slice(0, 120) : undefined;
+      const clientName = typeof body.client_name === "string" ? body.client_name.slice(0, 120) : null;
       const clientId = `pub_${randomBytes(16).toString("base64url")}`;
       const createdAt = Math.floor(now() / 1000);
-      registrations.set(clientId, {
+      await clients.save({
         clientId,
-        ...(clientName ? { clientName } : {}),
+        clientName,
         redirectUris,
-        flexibleRedirects: false,
-        createdAt,
         expiresAt: now() + ACCOUNT_TTL_MS,
       });
       return {
@@ -161,14 +185,14 @@ export function createAuthService(config: AppConfig, options: AuthOptions = {}):
       };
     },
 
-    startAuthorize(query) {
+    async startAuthorize(query) {
       sweep();
       const clientId = query.client_id;
       const redirectUri = query.redirect_uri;
       if (!clientId || !redirectUri) {
         return json(400, "invalid_request", "client_id and redirect_uri are required.");
       }
-      const client = clientById(clientId);
+      const client = await clientById(clientId);
       if (!client) return json(400, "invalid_client", "Unknown client_id.");
       if (!redirectAllowed(client, redirectUri)) {
         return json(400, "invalid_request", "redirect_uri is not registered for that client_id.");
@@ -186,54 +210,68 @@ export function createAuthService(config: AppConfig, options: AuthOptions = {}):
       if (!config.signInConfigured || !config.githubClientId) {
         return fail(redirectUri, query.state, "server_error", "Sign-in is not configured on this server.");
       }
-      const state = randomBytes(32).toString("base64url");
-      logins.set(state, {
+      const consentId = randomBytes(32).toString("base64url");
+      const browserToken = randomBytes(32).toString("base64url");
+      pending.set(consentId, {
         clientId,
         redirectUri,
         codeChallenge: query.code_challenge,
         clientState: query.state,
         resource,
+        browserToken,
         expiresAt: now() + LOGIN_TTL_MS,
       });
       return {
         type: "html",
         status: 200,
+        browserToken,
         body: consentPage({
           clientLabel: client.clientName ? `${client.clientName} (${client.clientId})` : client.clientId,
           redirectUri,
           scopes: "projects",
-          state,
+          githubScope: GITHUB_LOGIN_SCOPE,
+          state: consentId,
         }),
       };
     },
 
-    confirmConsent(state) {
-      sweep();
-      const txn = logins.get(state);
-      if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
+    confirmConsent(state, proof) {
+      const txn = findPending(state);
+      if (isJson(txn)) return txn;
+      const rejected = rejectProof(txn, proof);
+      if (rejected) return rejected;
       if (!config.signInConfigured || !config.githubClientId) {
         return fail(txn.redirectUri, txn.clientState, "server_error", "Sign-in is not configured on this server.");
       }
+      pending.delete(state);
+      const githubState = randomBytes(32).toString("base64url");
+      logins.set(githubState, txn);
       const github = new URL(config.githubAuthorizeUrl);
       github.searchParams.set("client_id", config.githubClientId);
       github.searchParams.set("redirect_uri", githubCallbackUrl(config.publicBaseUrl));
-      github.searchParams.set("scope", "read:user");
-      github.searchParams.set("state", state);
+      github.searchParams.set("scope", GITHUB_LOGIN_SCOPE);
+      github.searchParams.set("state", githubState);
       return { type: "redirect", location: github.toString() };
     },
 
-    denyConsent(state) {
-      sweep();
-      const txn = logins.get(state);
-      if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
-      logins.delete(state);
+    denyConsent(state, proof) {
+      const txn = findPending(state);
+      if (isJson(txn)) return txn;
+      const rejected = rejectProof(txn, proof);
+      if (rejected) return rejected;
+      pending.delete(state);
       return fail(txn.redirectUri, txn.clientState, "access_denied", "The catalog login was declined.");
     },
 
-    finishLogin(state, user) {
-      sweep();
-      const txn = logins.get(state);
-      if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
+    beginCallback(state, browserToken) {
+      const txn = findLogin(state, browserToken);
+      if (isJson(txn)) return txn;
+      return null;
+    },
+
+    finishLogin(state, user, browserToken) {
+      const txn = findLogin(state, browserToken);
+      if (isJson(txn)) return txn;
       logins.delete(state);
       const code = randomBytes(32).toString("base64url");
       codes.set(code, {
@@ -252,18 +290,16 @@ export function createAuthService(config: AppConfig, options: AuthOptions = {}):
       return { type: "redirect", location: back.toString() };
     },
 
-    denyLogin(state) {
-      sweep();
-      const txn = logins.get(state);
-      if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
+    denyLogin(state, browserToken) {
+      const txn = findLogin(state, browserToken);
+      if (isJson(txn)) return txn;
       logins.delete(state);
       return fail(txn.redirectUri, txn.clientState, "access_denied", "GitHub login was declined.");
     },
 
-    failLogin(state) {
-      sweep();
-      const txn = logins.get(state);
-      if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
+    failLogin(state, browserToken) {
+      const txn = findLogin(state, browserToken);
+      if (isJson(txn)) return txn;
       logins.delete(state);
       return fail(txn.redirectUri, txn.clientState, "server_error", "GitHub login did not finish.");
     },
@@ -271,7 +307,7 @@ export function createAuthService(config: AppConfig, options: AuthOptions = {}):
     async exchangeToken(body) {
       sweep();
       const clientId = body.client_id;
-      if (!clientId || !clientById(clientId)) return json(400, "invalid_client", "Unknown client_id.");
+      if (!clientId || !(await clientById(clientId))) return json(400, "invalid_client", "Unknown client_id.");
       const resource = mcpResource(config.publicBaseUrl);
       if (!resourceOk(body.resource, resource)) {
         return json(400, "invalid_target", "resource must be this server's MCP URL.");
@@ -283,20 +319,20 @@ export function createAuthService(config: AppConfig, options: AuthOptions = {}):
       if (!body.code || !body.redirect_uri || !body.code_verifier) {
         return json(400, "invalid_request", "code, redirect_uri, and code_verifier are required.");
       }
-      const pending = codes.get(body.code);
-      if (!pending || pending.expiresAt <= now()) {
+      const pendingCode = codes.get(body.code);
+      if (!pendingCode || pendingCode.expiresAt <= now()) {
         codes.delete(body.code);
         return json(400, "invalid_grant", "The code is unknown or already used.");
       }
-      if (pending.clientId !== clientId || pending.redirectUri !== body.redirect_uri) {
+      if (pendingCode.clientId !== clientId || pendingCode.redirectUri !== body.redirect_uri) {
         return json(400, "invalid_grant", "The code does not match this client.");
       }
-      if (!verifyPkce(body.code_verifier, pending.codeChallenge)) {
+      if (!verifyPkce(body.code_verifier, pendingCode.codeChallenge)) {
         codes.delete(body.code);
         return json(400, "invalid_grant", "PKCE verification failed.");
       }
       codes.delete(body.code);
-      return issue(clientId, pending.userId, pending.login, pending.resource);
+      return issue(clientId, pendingCode.userId, pendingCode.login, pendingCode.resource);
     },
 
     async verifyAccessToken(token) {
@@ -334,8 +370,8 @@ export function createAuthService(config: AppConfig, options: AuthOptions = {}):
       secret: config.jwtSecret,
       issuer: config.publicBaseUrl,
       audience: rotated.session.resource,
-      subject: rotated.session.userId,
       clientId: rotated.session.clientId,
+      subject: rotated.session.userId,
       login: rotated.session.login,
       ttlSeconds: config.jwtTtlSeconds,
     });
@@ -383,6 +419,39 @@ export function createAuthService(config: AppConfig, options: AuthOptions = {}):
       },
     };
   }
+}
+
+function repositories(options: AuthOptions): { refreshTokens: RefreshRepository; clients: ClientRepository } {
+  if (options.refreshTokens && options.clients) {
+    return { refreshTokens: options.refreshTokens, clients: options.clients };
+  }
+  const owned = createMemoryDatabase();
+  return {
+    refreshTokens: options.refreshTokens ?? owned.refreshTokens,
+    clients: options.clients ?? owned.oauthClients,
+  };
+}
+
+function rejectProof(txn: LoginTxn, proof: BrowserProof): JsonResult | null {
+  if (!proof.originOk) {
+    return json(400, "invalid_request", "The consent form was not submitted from this site.");
+  }
+  if (!browserOk(txn.browserToken, proof.browserToken)) {
+    return json(400, "invalid_request", "This login attempt does not match this browser.");
+  }
+  return null;
+}
+
+function browserOk(expected: string, presented: string | undefined): boolean {
+  if (!presented) return false;
+  const left = Buffer.from(expected);
+  const right = Buffer.from(presented);
+  if (left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
+}
+
+function isJson(value: LoginTxn | JsonResult): value is JsonResult {
+  return "type" in value;
 }
 
 function hashToken(token: string): string {
