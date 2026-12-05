@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { CATALOG_QUERIES } from "../../src/catalog/queries.js";
+import { HavenCatalog } from "../../src/catalog/client.js";
+import { CATALOG_QUERIES, SEARCH_WITH_KEYWORD } from "../../src/catalog/queries.js";
 import { formatCents, parseAmountToCents } from "../../src/catalog/money.js";
 import { interpretBrief } from "../../src/catalog/filter.js";
-import { findFurniture, getFurniture } from "../../src/mcp/furniture.js";
-import type { Catalog, CatalogProduct } from "../../src/catalog/types.js";
+import { findFurniture, getFurniture, SEARCH_PAGE_CAP } from "../../src/mcp/furniture.js";
+import type { Catalog, CatalogProduct, CatalogSearchPage } from "../../src/catalog/types.js";
 
 describe("catalog tools", () => {
   it("SPEC-23 formats USD amounts as decimals", () => {
@@ -25,11 +26,11 @@ describe("catalog tools", () => {
     ]);
     const hits = await findFurniture(catalog, { keyword: "sample", maxPrice: 500 });
     assert.deepEqual(
-      hits.map((hit) => hit.title),
+      hits.items.map((hit) => hit.title),
       ["Sample Oak Chair"],
     );
-    assert.equal(hits[0]?.priceUsd, "120.00");
-    assert.match(hits[0]?.reason ?? "", /within 500 USD/);
+    assert.equal(hits.items[0]?.priceUsd, "120.00");
+    assert.match(hits.items[0]?.reason ?? "", /within 500 USD/);
   });
 
   it("SPEC-03 applies category and availability on the hits", async () => {
@@ -45,7 +46,7 @@ describe("catalog tools", () => {
     ]);
     const hits = await findFurniture(catalog, { category: "dining chairs", availableOnly: true });
     assert.deepEqual(
-      hits.map((hit) => hit.handle),
+      hits.items.map((hit) => hit.handle),
       ["sample-oak-chair"],
     );
   });
@@ -63,10 +64,124 @@ describe("catalog tools", () => {
     ]);
     const hits = await findFurniture(catalog, { keyword: "chair" });
     assert.deepEqual(
-      hits.map((hit) => hit.title),
+      hits.items.map((hit) => hit.title),
       ["Sample Oak Chair"],
     );
-    assert.match(hits[0]?.reason ?? "", /Matches "chair"/);
+    assert.match(hits.items[0]?.reason ?? "", /Matches "chair"/);
+  });
+
+  it("SPEC-29 walks later pages and says when matches were withheld", async () => {
+    let calls = 0;
+    const sofa = piece({
+      id: "gid://example/sofa",
+      handle: "wool-sofa",
+      title: "Sample Wool Sofa",
+      description: "A sofa invented for this test.",
+      productType: "Sofas",
+      tags: ["sofas"],
+    });
+    const chair = piece({ title: "Sample Oak Chair" });
+    const catalog: Catalog = {
+      async search() {
+        calls += 1;
+        if (calls === 1) return page([sofa], true, "page-2");
+        return page([chair], false, null);
+      },
+      async getById() {
+        return null;
+      },
+      async getByHandle() {
+        return null;
+      },
+    };
+    const found = await findFurniture(catalog, { keyword: "chair" });
+    assert.equal(calls, 2);
+    assert.deepEqual(
+      found.items.map((hit) => hit.title),
+      ["Sample Oak Chair"],
+    );
+    assert.equal(found.total, 1);
+    assert.equal(found.truncated, false);
+    assert.equal(found.withheld, false);
+
+    const many = fakeCatalog(
+      Array.from({ length: 10 }, (_, index) =>
+        piece({
+          id: `gid://example/${index}`,
+          handle: `chair-${index}`,
+          title: `Sample Chair ${index}`,
+        }),
+      ),
+    );
+    const limited = await findFurniture(many, { keyword: "chair", limit: 3 });
+    assert.equal(limited.items.length, 3);
+    assert.equal(limited.total, 10);
+    assert.equal(limited.truncated, false);
+    assert.equal(limited.withheld, true);
+
+    let capped = 0;
+    const endless: Catalog = {
+      async search() {
+        capped += 1;
+        return page([], true, `cursor-${capped}`);
+      },
+      async getById() {
+        return null;
+      },
+      async getByHandle() {
+        return null;
+      },
+    };
+    const stopped = await findFurniture(endless, { keyword: "chair" });
+    assert.equal(capped, SEARCH_PAGE_CAP);
+    assert.equal(stopped.truncated, true);
+    assert.equal(stopped.withheld, true);
+    assert.equal(stopped.total, 0);
+  });
+
+  it("SPEC-29 reads pageInfo from the catalog client and keeps filters out of the query", async () => {
+    assert.match(SEARCH_WITH_KEYWORD, /pageInfo/);
+    assert.match(SEARCH_WITH_KEYWORD, /\$after/);
+    assert.match(SEARCH_WITH_KEYWORD, /query: \$q/);
+    assert.equal(/products\([^)]*available/i.test(SEARCH_WITH_KEYWORD), false);
+
+    const original = globalThis.fetch;
+    const bodies: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      bodies.push(String(init?.body ?? ""));
+      const second = bodies.length > 1;
+      return Response.json({
+        data: {
+          products: {
+            pageInfo: { hasNextPage: !second, endCursor: second ? null : "cursor-2" },
+            edges: [
+              {
+                node: gqlProduct(
+                  second ? "gid://shopify/Product/2" : "gid://shopify/Product/1",
+                  second ? "second-chair" : "first-sofa",
+                  second ? "Second Chair" : "First Sofa",
+                  second ? "Chairs" : "Sofas",
+                ),
+              },
+            ],
+          },
+        },
+      });
+    };
+    try {
+      const catalog = new HavenCatalog("https://catalog.test/api");
+      const result = await findFurniture(catalog, { keyword: "chair" });
+      assert.deepEqual(
+        result.items.map((item) => item.title),
+        ["Second Chair"],
+      );
+      assert.equal(result.total, 1);
+      assert.equal(result.truncated, false);
+      assert.equal(bodies.length, 2);
+      assert.match(bodies[1] ?? "", /cursor-2/);
+    } finally {
+      globalThis.fetch = original;
+    }
   });
 
   it("SPEC-05 returns one piece by handle", async () => {
@@ -89,7 +204,7 @@ describe("catalog tools", () => {
   it("SPEC-15 find and get do not take a user", async () => {
     const catalog = fakeCatalog([piece({})]);
     const hits = await findFurniture(catalog, { keyword: "oak" });
-    assert.equal(hits.length, 1);
+    assert.equal(hits.items.length, 1);
     const detail = await getFurniture(catalog, { id: "gid://example/1" });
     assert.equal(detail.handle, "sample-oak-chair");
   });
@@ -100,6 +215,10 @@ describe("catalog tools", () => {
     }
   });
 });
+
+function page(products: CatalogProduct[], hasNextPage: boolean, endCursor: string | null): CatalogSearchPage {
+  return { products, hasNextPage, endCursor };
+}
 
 function piece(overrides: Partial<CatalogProduct>): CatalogProduct {
   return {
@@ -130,7 +249,7 @@ function piece(overrides: Partial<CatalogProduct>): CatalogProduct {
 function fakeCatalog(products: CatalogProduct[]): Catalog {
   return {
     async search() {
-      return products;
+      return page(products, false, null);
     },
     async getById(id) {
       return products.find((product) => product.id === id) ?? null;
@@ -138,5 +257,20 @@ function fakeCatalog(products: CatalogProduct[]): Catalog {
     async getByHandle(handle) {
       return products.find((product) => product.handle === handle) ?? null;
     },
+  };
+}
+
+function gqlProduct(id: string, handle: string, title: string, productType: string) {
+  return {
+    id,
+    handle,
+    title,
+    description: title,
+    productType,
+    tags: title.toLowerCase().includes("chair") ? ["chair"] : ["sofa"],
+    availableForSale: true,
+    priceRange: { minVariantPrice: { amount: "10.00", currencyCode: "USD" } },
+    featuredImage: { url: "https://example.test/p.jpg" },
+    variants: { edges: [] },
   };
 }

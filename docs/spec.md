@@ -25,7 +25,9 @@ A caller sends `Accept: application/json, text/event-stream` and `Content-Type: 
 
 ### SPEC-22 Health
 
-`GET /health` returns `200` and JSON `{ "ok": true, "signInConfigured": <boolean> }`.
+`GET /health` returns `200` and JSON `{ "ok": true, "signInConfigured": <boolean>, "revision": "<git sha or unknown>" }`.
+
+`signInConfigured` is true only when both `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` are set. That is the login flag. `revision` is `GIT_SHA` when the process was started with it, otherwise `unknown`.
 
 ## Catalog tools
 
@@ -50,7 +52,7 @@ Filler words such as "the" and "please" are dropped from the keyword. A price ph
 
 ### SPEC-03 Filters applied here
 
-Category, max price, and availability are **not** sent inside the GraphQL `products(query:)` string. They are applied in this process to the products that search returned.
+Category, max price, and availability are **not** sent inside the GraphQL `products(query:)` string. Search reads Shopify pages of 50 (`products(first: 50)` with `after`) and applies those filters in this process to every page it reads. It stops at the end of the catalog or after 8 pages, whichever comes first.
 
 `maxPrice` compares the catalog minimum variant price. A piece over the cap is dropped. A lower cap returns fewer pieces than the same keyword with no cap.
 
@@ -81,11 +83,18 @@ Each hit includes `priceUsd` as a decimal string with two places (`"229.00"`) an
       "imageUrl": "https://example.test/image.jpg",
       "reason": "Matches \"chair\", 229.00 USD, available."
     }
-  ]
+  ],
+  "total": 1,
+  "truncated": false,
+  "withheld": false
 }
 ```
 
 An empty `items` array is a successful search.
+
+### SPEC-29 Search completeness
+
+`items` is at most `limit` of the matches in the pages that were read. `total` is how many matches those pages contained. `truncated` is true when Shopify still had another page that was not read. `withheld` is true when `items` is shorter than `total`, or when `truncated` is true. A client can rely on `withheld` to know that more matches were not returned.
 
 ### SPEC-05 get_furniture
 
@@ -111,37 +120,43 @@ The GraphQL documents only read products. They do not call the mock cart or chec
 
 ## Project list
 
-The list is in memory, keyed by the signed-in user id (the GitHub numeric id in the JWT `sub`). It is empty when the process starts (SPEC-14). Restarting the process drops every list.
+The list is a file keyed by the signed-in user id (the GitHub numeric id in the JWT `sub`). The path is `PROJECT_STORE_PATH`, or `data/projects.json` when that is unset. A new file is empty (SPEC-14). Restarting the process keeps the lines when that file is still there.
 
-One line per product (SPEC-27). Adding the same id again returns `alreadyThere: true` and does not duplicate the line. The snapshotted USD price is the minimum variant price at add time.
+One line per product id and variant id (SPEC-27). `quantity` is a whole number from 1 to 99 and defaults to 1. Adding the same product and variant again adds to the quantity, returns `alreadyThere: true`, and does not create a second line. The snapshotted USD unit price is the chosen variant's price at the first add. A later add does not replace that snapshot. When `variantId` is omitted and the product has USD variants, the lowest-priced variant is chosen, and ties break by variant id. The total is the sum of unit price times quantity.
 
 ### SPEC-07 project_add
 
-Input: `id` and/or `handle`. The piece must exist and be priced in USD.
+Input: `id` and/or `handle`, optional `variantId`, optional `quantity`. The piece must exist and be priced in USD. `variantId`, when sent, must be one of that piece's variants.
 
-Result: `{ "alreadyThere": false, "item": { "id", "handle", "title", "priceUsd", "imageUrl" } }`.
+Result: `{ "userId", "login", "alreadyThere": false, "item": { "id", "handle", "title", "variantId", "variantTitle", "options", "quantity", "priceUsd", "lineUsd", "imageUrl" } }`.
+
+`userId` is the GitHub numeric id from the bearer token. `login` is the GitHub login from that token, or null when the token has none. `priceUsd` is the snapshotted unit price. `lineUsd` is that unit price times `quantity`.
 
 ### SPEC-08 project_remove
 
-Input: `id` or `handle`. Removes that line. Unknown pieces return `That piece is not on the project list.`
+Input: `id` or `handle`, and `variantId` when more than one variant of that piece is on the list. Removes that line. Unknown pieces return `That piece is not on the project list.` Several matching lines without `variantId` ask for the variant id.
+
+The result includes `userId`, `login`, and `removed` with the same item fields as `project_add`.
 
 ### SPEC-09 project_list
 
-Result: `{ "items": [ ... ] }` for the current user only. Another user's list is not included (SPEC-13).
+Result: `{ "userId", "login", "items": [ ... ] }` for the current user only. Another user's list is not included (SPEC-13).
 
 ### SPEC-10 project_total
 
-Result: `{ "currency": "USD", "amount": "12.50" }`. `amount` is the sum of the snapshotted USD prices. An empty list totals `0.00`.
+Result: `{ "userId", "login", "currency": "USD", "amount": "12.50" }`. `amount` is the sum of the snapshotted USD unit prices times quantities. An empty list totals `0.00`.
 
 ### SPEC-11 Missing token
 
 When GitHub login **is** configured, `project_add`, `project_remove`, `project_list`, and `project_total` without a bearer token do not run. `POST /mcp` returns **401** and:
 
 ```
-WWW-Authenticate: Bearer realm="furniture-catalog", resource_metadata="<origin>/.well-known/oauth-protected-resource"
+WWW-Authenticate: Bearer realm="furniture-catalog", scope="projects", resource_metadata="<origin>/.well-known/oauth-protected-resource"
 ```
 
 The body is `{ "error": "sign_in_required", "error_description": "..." }`.
+
+`scope="projects"` is the step-up signal. One completed login is enough: the next project call that sends that bearer token runs, and the result includes the GitHub id the token proved. A second login is not required.
 
 A bearer token that does not verify is `401` with `invalid_token`, including on search.
 
@@ -200,7 +215,7 @@ The callback path is `/oauth/github/callback`. It is the `redirect_uri` I send t
 - `refresh_token`
 - `scope`: `projects`
 
-The JWT `sub` is the GitHub numeric user id. `aud` is `<origin>/mcp`. The GitHub access token is not in the response and is not written to the log.
+The JWT `sub` is the GitHub numeric user id. The JWT also carries `login`, the GitHub login read while exchanging the code. `aud` is `<origin>/mcp`. The GitHub access token is not in the response and is not written to the log. Project tools echo `sub` as `userId` and `login` as `login`.
 
 The response sets `Cache-Control: no-store`.
 

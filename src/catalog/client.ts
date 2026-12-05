@@ -1,6 +1,6 @@
 import { parseAmountToCents } from "./money.js";
 import { PRODUCT_BY_HANDLE, PRODUCT_BY_ID, SEARCH_ALL, SEARCH_WITH_KEYWORD } from "./queries.js";
-import type { Catalog, CatalogProduct, CatalogVariant } from "./types.js";
+import type { Catalog, CatalogProduct, CatalogSearchPage, CatalogVariant } from "./types.js";
 
 export class CatalogError extends Error {
   constructor(message: string) {
@@ -19,6 +19,13 @@ type GqlVariant = {
   selectedOptions?: Array<{ name?: string; value?: string }>;
 };
 
+type GqlConnection = {
+  products?: {
+    pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+    edges?: Array<{ node?: GqlProduct }>;
+  };
+};
+
 type GqlProduct = {
   id?: string;
   handle?: string;
@@ -35,18 +42,25 @@ type GqlProduct = {
 export class HavenCatalog implements Catalog {
   constructor(private readonly url: string) {}
 
-  async search(keyword?: string): Promise<CatalogProduct[]> {
+  async search(keyword?: string, after?: string): Promise<CatalogSearchPage> {
     const trimmed = keyword?.trim();
+    const variables: Record<string, string> = {};
+    if (trimmed) variables.q = trimmed;
+    if (after) variables.after = after;
     const data = trimmed
-      ? await this.graphql<{ products?: { edges?: Array<{ node?: GqlProduct }> } }>(SEARCH_WITH_KEYWORD, {
-          q: trimmed,
-        })
-      : await this.graphql<{ products?: { edges?: Array<{ node?: GqlProduct }> } }>(SEARCH_ALL);
+      ? await this.graphql<GqlConnection>(SEARCH_WITH_KEYWORD, variables)
+      : await this.graphql<GqlConnection>(SEARCH_ALL, variables);
     const edges = data.products?.edges ?? [];
-    return edges.flatMap((edge) => {
+    const products = edges.flatMap((edge) => {
       const product = edge.node ? mapProduct(edge.node) : null;
       return product ? [product] : [];
     });
+    const cursor = data.products?.pageInfo?.endCursor;
+    return {
+      products,
+      hasNextPage: data.products?.pageInfo?.hasNextPage === true,
+      endCursor: typeof cursor === "string" && cursor ? cursor : null,
+    };
   }
 
   async getById(id: string): Promise<CatalogProduct | null> {

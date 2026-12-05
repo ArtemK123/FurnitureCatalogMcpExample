@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { after, before, describe, it } from "node:test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,9 +46,10 @@ describe("configured playground", { timeout: 90_000 }, () => {
   it("SPEC-22 answers /health", async () => {
     const response = await fetch(new URL("/health", baseUrl));
     assert.equal(response.status, 200);
-    const body = (await response.json()) as { ok?: boolean; signInConfigured?: boolean };
+    const body = (await response.json()) as { ok?: boolean; signInConfigured?: boolean; revision?: string };
     assert.equal(body.ok, true);
     assert.equal(body.signInConfigured, true);
+    assert.equal(body.revision, "e2e-revision");
   });
 
   it("SPEC-16 and SPEC-17 serve discovery over HTTP", async () => {
@@ -116,8 +119,15 @@ describe("configured playground", { timeout: 90_000 }, () => {
   it("SPEC-03 SPEC-04 SPEC-15 SPEC-23 searches the live catalog without a token", async () => {
     const open = await toolJson<{
       items: Array<{ id: string; title: string; priceUsd: string; imageUrl: string | null; reason: string; available: boolean }>;
+      total: number;
+      truncated: boolean;
+      withheld: boolean;
     }>(baseUrl, "find_furniture", { keyword: "lamp" });
     assert.ok(open.items.length > 0, "expected the mock catalog to return a lamp");
+    assert.equal(typeof open.total, "number");
+    assert.ok(open.total >= open.items.length);
+    assert.equal(typeof open.truncated, "boolean");
+    assert.equal(typeof open.withheld, "boolean");
     for (const item of open.items) {
       assert.match(item.priceUsd, /^\d+\.\d{2}$/);
       assert.match(item.reason, /USD/);
@@ -168,6 +178,7 @@ describe("configured playground", { timeout: 90_000 }, () => {
     const header = response.wwwAuthenticate;
     assert.match(header, /resource_metadata=/);
     assert.match(header, /oauth-protected-resource/);
+    assert.match(header, /scope="projects"/);
   });
 
   it("SPEC-19 rejects PKCE plain on the authorize endpoint", async () => {
@@ -235,14 +246,23 @@ describe("configured playground", { timeout: 90_000 }, () => {
     assert.equal(JSON.stringify(token).includes(githubStubMarkers.token), false);
     const payload = JSON.parse(Buffer.from(accessToken.split(".")[1] ?? "", "base64url").toString("utf8")) as {
       sub?: string;
+      login?: string;
       exp?: number;
       iat?: number;
     };
     assert.equal(payload.sub, "4242");
+    assert.equal(payload.login, "playground");
     assert.ok(payload.exp != null && payload.iat != null && payload.exp - payload.iat === 900);
 
-    const empty = await toolJson<{ items: unknown[] }>(baseUrl, "project_list", {}, accessToken);
+    const empty = await toolJson<{ items: unknown[]; userId: string; login: string }>(
+      baseUrl,
+      "project_list",
+      {},
+      accessToken,
+    );
     assert.deepEqual(empty.items, []);
+    assert.equal(empty.userId, "4242");
+    assert.equal(empty.login, "playground");
 
     const found = await toolJson<{ items: Array<{ id: string; priceUsd: string }> }>(baseUrl, "find_furniture", {
       keyword: "lamp",
@@ -250,18 +270,34 @@ describe("configured playground", { timeout: 90_000 }, () => {
     });
     const piece = found.items[0];
     assert.ok(piece);
-    await toolJson(baseUrl, "project_add", { id: piece.id }, accessToken);
-    const listed = await toolJson<{ items: Array<{ id: string; priceUsd: string }> }>(
+    const added = await toolJson<{
+      userId: string;
+      login: string;
+      item: { quantity: number; priceUsd: string; lineUsd: string };
+    }>(baseUrl, "project_add", { id: piece.id, quantity: 4 }, accessToken);
+    assert.equal(added.userId, "4242");
+    assert.equal(added.login, "playground");
+    assert.equal(added.item.quantity, 4);
+    assert.equal(added.item.lineUsd, lineAmount(added.item.priceUsd, 4));
+    const listed = await toolJson<{ userId: string; items: Array<{ id: string; priceUsd: string; quantity: number }> }>(
       baseUrl,
       "project_list",
       {},
       accessToken,
     );
+    assert.equal(listed.userId, "4242");
     assert.equal(listed.items.length, 1);
     assert.equal(listed.items[0]?.id, piece.id);
-    const total = await toolJson<{ currency: string; amount: string }>(baseUrl, "project_total", {}, accessToken);
+    assert.equal(listed.items[0]?.quantity, 4);
+    const total = await toolJson<{ currency: string; amount: string; userId: string }>(
+      baseUrl,
+      "project_total",
+      {},
+      accessToken,
+    );
+    assert.equal(total.userId, "4242");
     assert.equal(total.currency, "USD");
-    assert.equal(total.amount, piece.priceUsd);
+    assert.equal(total.amount, lineAmount(piece.priceUsd, 4));
     await toolJson(baseUrl, "project_remove", { id: piece.id }, accessToken);
     const afterRemove = await toolJson<{ items: unknown[] }>(baseUrl, "project_list", {}, accessToken);
     assert.deepEqual(afterRemove.items, []);
@@ -308,8 +344,9 @@ describe("unconfigured playground", { timeout: 90_000 }, () => {
 
   it("SPEC-12 search works and project tools say sign-in is not configured", async () => {
     const health = await fetch(new URL("/health", baseUrl));
-    const healthBody = (await health.json()) as { signInConfigured?: boolean };
+    const healthBody = (await health.json()) as { signInConfigured?: boolean; revision?: string };
     assert.equal(healthBody.signInConfigured, false);
+    assert.equal(healthBody.revision, "e2e-revision");
 
     const found = await toolJson<{ items: unknown[] }>(baseUrl, "find_furniture", { keyword: "lamp", limit: 1 });
     assert.ok(found.items.length > 0);
@@ -335,6 +372,7 @@ async function startEntry(extra: Record<string, string>): Promise<{
 }> {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
+  const dir = mkdtempSync(path.join(tmpdir(), "furniture-e2e-"));
   let output = "";
   const child = spawn(process.execPath, [entry], {
     cwd: root,
@@ -343,6 +381,8 @@ async function startEntry(extra: Record<string, string>): Promise<{
       PORT: String(port),
       HOST: "127.0.0.1",
       PUBLIC_BASE_URL: baseUrl,
+      GIT_SHA: "e2e-revision",
+      PROJECT_STORE_PATH: path.join(dir, "projects.json"),
       ...extra,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -367,8 +407,18 @@ async function startEntry(extra: Record<string, string>): Promise<{
   return {
     baseUrl,
     logs: () => output,
-    stop: () => stopChild(child),
+    stop: async () => {
+      await stopChild(child);
+      rmSync(dir, { recursive: true, force: true });
+    },
   };
+}
+
+function lineAmount(priceUsd: string, quantity: number): string {
+  const [whole, fraction = "00"] = priceUsd.split(".");
+  const cents = Number(whole) * 100 + Number(fraction.padEnd(2, "0").slice(0, 2));
+  const total = cents * quantity;
+  return `${Math.floor(total / 100)}.${String(total % 100).padStart(2, "0")}`;
 }
 
 async function waitForHealth(baseUrl: string, exitCode: () => number | null, logs: () => string): Promise<void> {

@@ -12,12 +12,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  apply:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: infra/terraform
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Unit tests
+        run: npm test
+      - name: End to end
+        run: npm run test:e2e
+
+  apply:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -31,6 +47,10 @@ jobs:
           role-to-assume: arn:aws:iam::760366575309:role/furniture-catalog-mcp-gha
           aws-region: us-east-1
       - name: Init
+        working-directory: infra/terraform
         run: terraform init -input=false -backend-config=backend-prod.hcl
       - name: Apply prod
+        working-directory: infra/terraform
         run: terraform apply -input=false -auto-approve -var=environment=prod
+      - name: Deploy the tested commit
+        run: bash infra/terraform/ci-deploy.sh prod

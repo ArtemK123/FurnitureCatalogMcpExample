@@ -31,6 +31,7 @@ type AuthCode = {
   redirectUri: string;
   codeChallenge: string;
   userId: string;
+  login: string;
   resource: string;
   expiresAt: number;
 };
@@ -38,6 +39,7 @@ type AuthCode = {
 type RefreshToken = {
   clientId: string;
   userId: string;
+  login: string;
   resource: string;
   expiresAt: number;
 };
@@ -49,7 +51,7 @@ export type StartResult = JsonResult | RedirectResult;
 export type AuthService = {
   register(body: unknown): JsonResult;
   startAuthorize(query: Record<string, string | undefined>): StartResult;
-  finishLogin(state: string, userId: string): StartResult;
+  finishLogin(state: string, user: { userId: string; login: string }): StartResult;
   denyLogin(state: string): StartResult;
   failLogin(state: string): StartResult;
   exchangeToken(body: Record<string, string | undefined>): Promise<JsonResult>;
@@ -178,7 +180,7 @@ export function createAuthService(config: AppConfig): AuthService {
       return { type: "redirect", location: github.toString() };
     },
 
-    finishLogin(state, userId) {
+    finishLogin(state, user) {
       sweep();
       const txn = logins.get(state);
       if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
@@ -188,7 +190,8 @@ export function createAuthService(config: AppConfig): AuthService {
         clientId: txn.clientId,
         redirectUri: txn.redirectUri,
         codeChallenge: txn.codeChallenge,
-        userId,
+        userId: user.userId,
+        login: user.login,
         resource: txn.resource,
         expiresAt: Date.now() + CODE_TTL_MS,
       });
@@ -244,7 +247,7 @@ export function createAuthService(config: AppConfig): AuthService {
         return json(400, "invalid_grant", "PKCE verification failed.");
       }
       codes.delete(body.code);
-      return issue(clientId, pending.userId, pending.resource);
+      return issue(clientId, pending.userId, pending.login, pending.resource);
     },
 
     async verifyAccessToken(token) {
@@ -261,7 +264,10 @@ export function createAuthService(config: AppConfig): AuthService {
         scopes: ["projects"],
         ...(claims.expiresAt != null ? { expiresAt: claims.expiresAt } : {}),
         resource: new URL(mcpResource(config.publicBaseUrl)),
-        extra: { userId: claims.userId },
+        extra: {
+          userId: claims.userId,
+          ...(claims.login ? { login: claims.login } : {}),
+        },
       };
     },
   };
@@ -275,22 +281,24 @@ export function createAuthService(config: AppConfig): AuthService {
       return json(400, "invalid_grant", "The refresh token is unknown or already used.");
     }
     refreshes.delete(current);
-    return issue(saved.clientId, saved.userId, saved.resource);
+    return issue(saved.clientId, saved.userId, saved.login, saved.resource);
   }
 
-  async function issue(clientId: string, userId: string, resource: string): Promise<JsonResult> {
+  async function issue(clientId: string, userId: string, login: string, resource: string): Promise<JsonResult> {
     const accessToken = await signAccessToken({
       secret: config.jwtSecret,
       issuer: config.publicBaseUrl,
       audience: resource,
       subject: userId,
       clientId,
+      login,
       ttlSeconds: config.jwtTtlSeconds,
     });
     const refreshToken = randomBytes(32).toString("base64url");
     refreshes.set(refreshToken, {
       clientId,
       userId,
+      login,
       resource,
       expiresAt: Date.now() + REFRESH_TTL_MS,
     });

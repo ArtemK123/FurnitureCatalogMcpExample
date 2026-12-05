@@ -3,6 +3,7 @@ import { SignJWT, jwtVerify } from "jose";
 
 export type AccessClaims = {
   userId: string;
+  login: string | null;
   clientId: string;
   scope: string;
   expiresAt?: number;
@@ -14,9 +15,10 @@ export async function signAccessToken(input: {
   audience: string;
   subject: string;
   clientId: string;
+  login: string;
   ttlSeconds: number;
 }): Promise<string> {
-  return new SignJWT({ client_id: input.clientId, scope: "projects" })
+  return new SignJWT({ client_id: input.clientId, scope: "projects", login: input.login })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuer(input.issuer)
     .setAudience(input.audience)
@@ -42,8 +44,10 @@ export async function readAccessToken(input: {
     });
     if (typeof payload.sub !== "string" || !payload.sub) return null;
     if (typeof payload.client_id !== "string" || !payload.client_id) return null;
+    const login = typeof payload.login === "string" && payload.login ? payload.login : null;
     return {
       userId: payload.sub,
+      login,
       clientId: payload.client_id,
       scope: typeof payload.scope === "string" ? payload.scope : "",
       ...(typeof payload.exp === "number" ? { expiresAt: payload.exp } : {}),

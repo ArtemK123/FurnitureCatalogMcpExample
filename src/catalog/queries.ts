@@ -22,12 +22,19 @@ export const PRODUCT_SELECTION = `
   }
 `;
 
-export const SEARCH_WITH_KEYWORD = `query ($q: String) {
-  products(first: 50, query: $q) { edges { node { ${PRODUCT_SELECTION} } } }
+// Category, price, and availability stay out of this query. Pages are walked here, then filtered in process.
+export const SEARCH_WITH_KEYWORD = `query ($q: String, $after: String) {
+  products(first: 50, after: $after, query: $q) {
+    pageInfo { hasNextPage endCursor }
+    edges { node { ${PRODUCT_SELECTION} } }
+  }
 }`;
 
-export const SEARCH_ALL = `query {
-  products(first: 50) { edges { node { ${PRODUCT_SELECTION} } } }
+export const SEARCH_ALL = `query ($after: String) {
+  products(first: 50, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    edges { node { ${PRODUCT_SELECTION} } }
+  }
 }`;
 
 export const PRODUCT_BY_ID = `query ($id: ID!) {

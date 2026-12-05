@@ -1,11 +1,46 @@
 #!/bin/bash
-# Build the public image, run node dist/index.js, and serve it with Caddy.
-# The certificate name is this instance's public IP on sslip.io. No GitHub secret is set.
+# Install Docker and Caddy, then build the catalog image for this instance's Elastic IP.
+# GitHub client values and the JWT secret are read from SSM by deploy-app.sh. They are not echoed.
 set -euo pipefail
 
 LOG=/var/log/furniture-catalog-setup.log
 exec > >(tee -a "$LOG") 2>&1
 echo "setup start $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+fetch_imds() {
+  local path="$1"
+  local token
+  token="$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")"
+  curl -fsS -H "X-aws-ec2-metadata-token: ${token}" "http://169.254.169.254/latest/meta-data/${path}"
+}
+
+expected=""
+for _ in $(seq 1 15); do
+  if expected="$(fetch_imds tags/instance/ExpectedPublicIp)" && [[ -n "${expected}" ]]; then
+    break
+  fi
+  expected=""
+  sleep 2
+done
+
+public_ip=""
+for _ in $(seq 1 60); do
+  if public_ip="$(fetch_imds public-ipv4)" && [[ -n "${public_ip}" ]]; then
+    if [[ -z "${expected}" || "${public_ip}" == "${expected}" ]]; then
+      break
+    fi
+  fi
+  public_ip=""
+  sleep 2
+done
+if [[ ! "${public_ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+  echo "public ipv4 missing"
+  exit 1
+fi
+if [[ -n "${expected}" && "${public_ip}" != "${expected}" ]]; then
+  echo "public ipv4 did not match the elastic ip"
+  exit 1
+fi
 
 dnf install -y docker git tar gzip
 systemctl enable --now docker
@@ -26,26 +61,6 @@ if ! swapon --show | grep -q '/swapfile'; then
 fi
 if ! grep -q '/swapfile' /etc/fstab; then
   echo '/swapfile none swap sw 0 0' >> /etc/fstab
-fi
-
-fetch_imds() {
-  local path="$1"
-  local token
-  token="$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")"
-  curl -fsS -H "X-aws-ec2-metadata-token: ${token}" "http://169.254.169.254/latest/meta-data/${path}"
-}
-
-public_ip=""
-for _ in $(seq 1 30); do
-  if public_ip="$(fetch_imds public-ipv4)" && [[ -n "${public_ip}" ]]; then
-    break
-  fi
-  public_ip=""
-  sleep 2
-done
-if [[ ! "${public_ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-  echo "public ipv4 missing"
-  exit 1
 fi
 
 host="${public_ip//./-}.sslip.io"
@@ -97,6 +112,41 @@ EOF
 
 systemctl daemon-reload
 
+DATA_DIR=/var/lib/furniture-catalog
+install -d -m 1777 "${DATA_DIR}"
+data_dev=""
+for _ in $(seq 1 30); do
+  if [[ -b /dev/nvme1n1 ]]; then
+    data_dev=/dev/nvme1n1
+    break
+  fi
+  if [[ -b /dev/sdf ]]; then
+    data_dev=/dev/sdf
+    break
+  fi
+  if [[ -b /dev/xvdf ]]; then
+    data_dev=/dev/xvdf
+    break
+  fi
+  sleep 2
+done
+if [[ -n "${data_dev}" ]]; then
+  if ! blkid "${data_dev}" >/dev/null 2>&1; then
+    mkfs.ext4 -F "${data_dev}"
+  fi
+  data_uuid="$(blkid -s UUID -o value "${data_dev}")"
+  if [[ -n "${data_uuid}" ]] && ! grep -q "${data_uuid}" /etc/fstab; then
+    echo "UUID=${data_uuid} ${DATA_DIR} ext4 defaults,nofail 0 2" >> /etc/fstab
+  fi
+  if ! mountpoint -q "${DATA_DIR}"; then
+    mount "${DATA_DIR}"
+  fi
+  chmod 1777 "${DATA_DIR}"
+  echo "data volume mounted"
+else
+  echo "data volume not attached; project file stays on the root disk"
+fi
+
 REPO=/opt/furniture-catalog-mcp
 rm -rf "${REPO}"
 clone_ok=0
@@ -114,50 +164,26 @@ if [[ "${clone_ok}" -ne 1 ]]; then
 fi
 echo "cloned $(git -C "${REPO}" rev-parse HEAD)"
 
-build_ok=0
-for _ in $(seq 1 3); do
-  if docker build -t furniture-catalog-mcp "${REPO}" > /var/log/furniture-catalog-docker-build.log 2>&1; then
-    build_ok=1
-    break
-  fi
-  echo "docker build attempt failed"
-  tail -n 40 /var/log/furniture-catalog-docker-build.log
-  sleep 15
-done
-if [[ "${build_ok}" -ne 1 ]]; then
-  echo "docker build failed"
-  tail -n 80 /var/log/furniture-catalog-docker-build.log
+install -d -m 700 /etc/furniture-catalog
+printf '%s\n' "${origin}" > /etc/furniture-catalog/origin
+chmod 600 /etc/furniture-catalog/origin
+
+cat > /usr/local/bin/furniture-catalog-deploy <<'EOF'
+#!/bin/bash
+set -euo pipefail
+sha="${1:?pass the commit sha}"
+if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "commit sha must be 40 hex characters"
   exit 1
 fi
+repo=/opt/furniture-catalog-mcp
+git -C "${repo}" fetch --depth 1 origin "${sha}"
+git -C "${repo}" checkout --detach FETCH_HEAD
+exec bash "${repo}/infra/terraform/deploy-app.sh"
+EOF
+chmod 755 /usr/local/bin/furniture-catalog-deploy
 
-docker rm -f furniture-catalog-mcp >/dev/null 2>&1 || true
-docker run -d --name furniture-catalog-mcp --restart unless-stopped \
-  -p 127.0.0.1:3000:3000 \
-  -e "PUBLIC_BASE_URL=${origin}" \
-  -e HOST=0.0.0.0 \
-  -e PORT=3000 \
-  furniture-catalog-mcp
-
-cmd_json="$(docker inspect --format '{{json .Config.Cmd}}' furniture-catalog-mcp)"
-echo "container cmd ${cmd_json}"
-if [[ "${cmd_json}" != '["node","dist/index.js"]' ]]; then
-  echo "unexpected container command"
-  exit 1
-fi
-
-healthy=0
-for _ in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:3000/health" >/dev/null; then
-    healthy=1
-    break
-  fi
-  sleep 2
-done
-if [[ "${healthy}" -ne 1 ]]; then
-  echo "container health failed"
-  docker logs --tail 80 furniture-catalog-mcp || true
-  exit 1
-fi
+bash "${REPO}/infra/terraform/deploy-app.sh"
 
 systemctl enable caddy
 systemctl restart caddy

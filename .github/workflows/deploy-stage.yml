@@ -1,9 +1,9 @@
 name: deploy-stage
 
 on:
-  push:
-    branches:
-      - main
+  workflow_run:
+    workflows: ["tests"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -15,15 +15,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  apply:
+  test:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: infra/terraform
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Unit tests
+        run: npm test
+      - name: End to end
+        run: npm run test:e2e
+
+  apply:
+    needs: test
+    if: >-
+      always() &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
       - name: Terraform
         uses: hashicorp/setup-terraform@v3
         with:
@@ -34,6 +60,10 @@ jobs:
           role-to-assume: arn:aws:iam::760366575309:role/furniture-catalog-mcp-gha
           aws-region: us-east-1
       - name: Init
+        working-directory: infra/terraform
         run: terraform init -input=false -backend-config=backend-stage.hcl
       - name: Apply stage
+        working-directory: infra/terraform
         run: terraform apply -input=false -auto-approve -var=environment=stage
+      - name: Deploy the tested commit
+        run: bash infra/terraform/ci-deploy.sh stage

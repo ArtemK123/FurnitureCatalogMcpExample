@@ -14,7 +14,9 @@ describe("mcp access", () => {
     });
     assert.equal(decision.ok, false);
     if (!decision.ok) assert.equal(decision.error, "sign_in_required");
-    assert.match(wwwAuthenticate("http://127.0.0.1:3000"), /resource_metadata=/);
+    const header = wwwAuthenticate("http://127.0.0.1:3000");
+    assert.match(header, /resource_metadata=/);
+    assert.match(header, /scope="projects"/);
   });
 
   it("SPEC-12 lets the project tool run when sign-in is not configured", async () => {

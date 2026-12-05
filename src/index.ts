@@ -12,7 +12,7 @@ if ((process.env.GITHUB_CLIENT_ID?.trim() || process.env.GITHUB_CLIENT_SECRET?.t
 const app = createApp({
   config,
   catalog: new HavenCatalog(config.catalogUrl),
-  projects: createProjectStore(),
+  projects: createProjectStore(config.projectStorePath),
   auth: createAuthService(config),
 });
 

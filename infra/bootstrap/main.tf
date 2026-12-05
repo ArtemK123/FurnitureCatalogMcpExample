@@ -113,26 +113,181 @@ resource "aws_iam_role_policy" "deploy" {
         ]
       },
       {
-        Sid    = "PlaygroundInstances"
+        # Describe calls do not support a resource ARN.
+        Sid      = "DescribeEc2"
+        Effect   = "Allow"
+        Action   = ["ec2:Describe*"]
+        Resource = "*"
+      },
+      {
+        Sid    = "RunTaggedProjectInstances"
+        Effect = "Allow"
+        Action = ["ec2:RunInstances"]
+        Resource = [
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:network-interface/*",
+        ]
+        Condition = {
+          StringEquals = {
+            "aws:RequestTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid    = "RunOnCatalogNetwork"
+        Effect = "Allow"
+        Action = ["ec2:RunInstances"]
+        Resource = [
+          "arn:aws:ec2:${var.aws_region}::image/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:subnet/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:security-group/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:key-pair/*",
+        ]
+      },
+      {
+        Sid    = "ChangeThisProjectsInstances"
         Effect = "Allow"
         Action = [
-          "ec2:Describe*",
-          "ec2:CreateSecurityGroup",
+          "ec2:TerminateInstances",
+          "ec2:StartInstances",
+          "ec2:StopInstances",
+          "ec2:ModifyInstanceAttribute",
+          "ec2:ModifyInstanceMetadataOptions",
+        ]
+        Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*"
+        Condition = {
+          StringEquals = {
+            "aws:ResourceTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid      = "CreateProjectSecurityGroup"
+        Effect   = "Allow"
+        Action   = ["ec2:CreateSecurityGroup"]
+        Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:security-group/*"
+        Condition = {
+          StringEquals = {
+            "aws:RequestTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid      = "CreateSecurityGroupInVpc"
+        Effect   = "Allow"
+        Action   = ["ec2:CreateSecurityGroup"]
+        Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:vpc/*"
+      },
+      {
+        Sid    = "EditProjectSecurityGroups"
+        Effect = "Allow"
+        Action = [
           "ec2:DeleteSecurityGroup",
           "ec2:AuthorizeSecurityGroupIngress",
           "ec2:AuthorizeSecurityGroupEgress",
           "ec2:RevokeSecurityGroupIngress",
           "ec2:RevokeSecurityGroupEgress",
-          "ec2:CreateTags",
-          "ec2:DeleteTags",
-          "ec2:RunInstances",
-          "ec2:TerminateInstances",
-          "ec2:ModifyInstanceAttribute",
-          "ec2:ModifyInstanceMetadataOptions",
-          "ec2:StartInstances",
-          "ec2:StopInstances",
         ]
-        Resource = "*"
+        Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:security-group/*"
+        Condition = {
+          StringEquals = {
+            "aws:ResourceTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid    = "TagProjectResources"
+        Effect = "Allow"
+        Action = ["ec2:CreateTags"]
+        Resource = [
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:security-group/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:elastic-ip/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:network-interface/*",
+        ]
+        Condition = {
+          StringEquals = {
+            "aws:RequestTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid    = "UntagProjectResources"
+        Effect = "Allow"
+        Action = ["ec2:DeleteTags"]
+        Resource = [
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:security-group/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:elastic-ip/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:network-interface/*",
+        ]
+        Condition = {
+          StringEquals = {
+            "aws:ResourceTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid      = "AllocateProjectAddress"
+        Effect   = "Allow"
+        Action   = ["ec2:AllocateAddress"]
+        Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:elastic-ip/*"
+        Condition = {
+          StringEquals = {
+            "aws:RequestTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid    = "AttachProjectAddress"
+        Effect = "Allow"
+        Action = [
+          "ec2:AssociateAddress",
+          "ec2:DisassociateAddress",
+          "ec2:ReleaseAddress",
+        ]
+        Resource = [
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:elastic-ip/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+        ]
+        Condition = {
+          StringEquals = {
+            "aws:ResourceTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid    = "ProjectDataVolume"
+        Effect = "Allow"
+        Action = [
+          "ec2:CreateVolume",
+          "ec2:DeleteVolume",
+          "ec2:AttachVolume",
+          "ec2:DetachVolume",
+        ]
+        Resource = [
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+        ]
+        Condition = {
+          StringEquals = {
+            "aws:ResourceTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid    = "CreateProjectDataVolume"
+        Effect = "Allow"
+        Action = ["ec2:CreateVolume"]
+        Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*"
+        Condition = {
+          StringEquals = {
+            "aws:RequestTag/Project" = "furniture-catalog-mcp"
+          }
+        }
       },
       {
         Sid    = "EncryptedRootVolume"
@@ -164,6 +319,78 @@ resource "aws_iam_role_policy" "deploy" {
             "kms:GrantIsForAWSResource" = "true"
           }
         }
+      },
+      {
+        Sid    = "ProjectInstanceRole"
+        Effect = "Allow"
+        Action = [
+          "iam:CreateRole",
+          "iam:DeleteRole",
+          "iam:GetRole",
+          "iam:UpdateRole",
+          "iam:UpdateAssumeRolePolicy",
+          "iam:TagRole",
+          "iam:UntagRole",
+          "iam:ListRolePolicies",
+          "iam:ListAttachedRolePolicies",
+          "iam:ListInstanceProfilesForRole",
+          "iam:PutRolePolicy",
+          "iam:GetRolePolicy",
+          "iam:DeleteRolePolicy",
+          "iam:AttachRolePolicy",
+          "iam:DetachRolePolicy",
+          "iam:PassRole",
+          "iam:CreateInstanceProfile",
+          "iam:DeleteInstanceProfile",
+          "iam:GetInstanceProfile",
+          "iam:AddRoleToInstanceProfile",
+          "iam:RemoveRoleFromInstanceProfile",
+          "iam:TagInstanceProfile",
+          "iam:UntagInstanceProfile",
+        ]
+        Resource = [
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/furniture-catalog-mcp-*",
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:instance-profile/furniture-catalog-mcp-*",
+        ]
+      },
+      {
+        Sid      = "PassRoleToEc2"
+        Effect   = "Allow"
+        Action   = ["iam:PassRole"]
+        Resource = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/furniture-catalog-mcp-*"
+        Condition = {
+          StringEquals = {
+            "iam:PassedToService" = "ec2.amazonaws.com"
+          }
+        }
+      },
+      {
+        Sid      = "DeployCommandOnThisProject"
+        Effect   = "Allow"
+        Action   = ["ssm:SendCommand"]
+        Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*"
+        Condition = {
+          StringEquals = {
+            "aws:ResourceTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
+        Sid      = "DeployCommandDocument"
+        Effect   = "Allow"
+        Action   = ["ssm:SendCommand"]
+        Resource = "arn:aws:ssm:${var.aws_region}::document/AWS-RunShellScript"
+      },
+      {
+        # Command result reads do not take the instance ARN.
+        Sid    = "ReadDeployCommand"
+        Effect = "Allow"
+        Action = [
+          "ssm:GetCommandInvocation",
+          "ssm:ListCommandInvocations",
+          "ssm:ListCommands",
+        ]
+        Resource = "*"
       },
     ]
   })

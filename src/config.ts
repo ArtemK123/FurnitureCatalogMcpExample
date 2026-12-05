@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import path from "node:path";
 
 const GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
 const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
@@ -21,6 +22,8 @@ export type AppConfig = {
   publicClientId: string | null;
   publicClientRedirectUris: string[];
   extraHosts: string[];
+  revision: string;
+  projectStorePath: string;
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -45,6 +48,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     publicClientId: blankToNull(env.OAUTH_PUBLIC_CLIENT_ID),
     publicClientRedirectUris: splitList(env.OAUTH_PUBLIC_CLIENT_REDIRECT_URIS),
     extraHosts: splitList(env.ALLOWED_HOSTS),
+    revision: blankToNull(env.GIT_SHA) ?? "unknown",
+    projectStorePath: blankToNull(env.PROJECT_STORE_PATH) ?? path.join(process.cwd(), "data", "projects.json"),
   };
 }
 
