@@ -1,11 +1,27 @@
 # Same command the image runs: node dist/index.js.
-# The automated e2e test starts that entrypoint on the host.
-# This file is the container way to run it.
-# The project file lives on the furniture-projects volume, so a container restart keeps the lists.
+# The automated e2e test starts that entrypoint on the host, without Docker.
+# This file is the container way to run it, with Postgres on the same machine.
+# Postgres keeps project lines and refresh-token families. The volume outlives the app container.
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: furniture
+      POSTGRES_PASSWORD: furniture
+      POSTGRES_DB: furniture
+    volumes:
+      - furniture-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U furniture -d furniture"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
   mcp:
     build: .
     image: furniture-catalog-mcp:local
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "3000:3000"
     environment:
@@ -13,9 +29,9 @@ services:
       HOST: "0.0.0.0"
       PUBLIC_BASE_URL: "http://127.0.0.1:3000"
       GIT_SHA: local
-      PROJECT_STORE_PATH: /app/data/projects.json
-    volumes:
-      - furniture-projects:/app/data
+      JWT_SECRET: local-playground-jwt-secret
+      DATABASE_URL: postgres://furniture:furniture@postgres:5432/furniture
+      TRUST_CADDY_FORWARDED_FOR: "0"
 
 volumes:
-  furniture-projects:
+  furniture-pg:

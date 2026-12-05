@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { after, before, describe, it } from "node:test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -67,10 +65,12 @@ describe("configured playground", { timeout: 90_000 }, () => {
       registration_endpoint?: string;
       code_challenge_methods_supported?: string[];
       token_endpoint?: string;
+      authorization_response_iss_parameter_supported?: boolean;
     };
     assert.equal(metadata.registration_endpoint, `${baseUrl}/oauth/register`);
     assert.equal(metadata.token_endpoint, `${baseUrl}/oauth/token`);
     assert.deepEqual(metadata.code_challenge_methods_supported, ["S256"]);
+    assert.equal(metadata.authorization_response_iss_parameter_supported, true);
   });
 
   it("SPEC-18 registers a public OAuth client", async () => {
@@ -109,11 +109,19 @@ describe("configured playground", { timeout: 90_000 }, () => {
 
     const listed = await postMcp(baseUrl, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.equal(listed.status, 200);
-    const tools = (listed.body as { result?: { tools?: Array<{ name?: string }> } }).result?.tools ?? [];
+    const tools =
+      (listed.body as { result?: { tools?: Array<{ name?: string; outputSchema?: { type?: string; properties?: Record<string, unknown> }; inputSchema?: { properties?: Record<string, unknown> } }> } })
+        .result?.tools ?? [];
     assert.deepEqual(
       tools.map((tool) => tool.name).sort(),
       ["find_furniture", "get_furniture", "project_add", "project_list", "project_remove", "project_total"],
     );
+    for (const tool of tools) {
+      assert.equal(tool.outputSchema?.type, "object", tool.name);
+    }
+    const detail = tools.find((tool) => tool.name === "get_furniture");
+    assert.ok(detail?.inputSchema?.properties?.id);
+    assert.ok(detail?.inputSchema?.properties?.handle);
   });
 
   it("SPEC-03 SPEC-04 SPEC-15 SPEC-23 searches the live catalog without a token", async () => {
@@ -167,6 +175,16 @@ describe("configured playground", { timeout: 90_000 }, () => {
     assert.match(detail.priceUsd, /^\d+\.\d{2}$/);
   });
 
+  it("rejects get_furniture when neither id nor handle is sent", async () => {
+    const response = await postMcp(baseUrl, {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "get_furniture", arguments: {} },
+    });
+    assert.match(JSON.stringify(response.body), /id or a handle/i);
+  });
+
   it("SPEC-11 returns 401 for a project tool with no token", async () => {
     const response = await postMcp(baseUrl, {
       jsonrpc: "2.0",
@@ -187,14 +205,55 @@ describe("configured playground", { timeout: 90_000 }, () => {
     assert.equal(response.status, 302);
     const location = new URL(response.headers.get("location") ?? "http://127.0.0.1/missing");
     assert.equal(location.searchParams.get("error"), "invalid_request");
+    assert.equal(location.searchParams.get("iss"), baseUrl);
   });
 
-  it("SPEC-21 accepts the pre-registered public client id", async () => {
+  it("rejects authorize and token calls that omit resource", async () => {
+    const url = authorizeUrl(baseUrl, clientId, {
+      method: "S256",
+      challenge: createHash("sha256").update("d".repeat(50)).digest("base64url"),
+    });
+    url.searchParams.delete("resource");
+    const response = await fetch(url, { redirect: "manual" });
+    assert.equal(response.status, 302);
+    const location = new URL(response.headers.get("location") ?? "http://127.0.0.1/missing");
+    assert.equal(location.searchParams.get("error"), "invalid_target");
+    assert.equal(location.searchParams.get("iss"), baseUrl);
+
+    const token = await fetch(new URL("/oauth/token", baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: "missing-resource",
+        redirect_uri: "http://127.0.0.1:8765/callback",
+        client_id: clientId,
+        code_verifier: "h".repeat(50),
+      }),
+    });
+    assert.equal(token.status, 400);
+    const body = (await token.json()) as { error?: string };
+    assert.equal(body.error, "invalid_target");
+  });
+
+  it("SPEC-21 shows consent, then continues to the pre-registered public client", async () => {
     const url = authorizeUrl(baseUrl, "e2e-public-client", {
       method: "S256",
       challenge: createHash("sha256").update("d".repeat(50)).digest("base64url"),
     });
-    const response = await fetch(url, { redirect: "manual" });
+    const consent = await fetch(url, { redirect: "manual" });
+    assert.equal(consent.status, 200);
+    const html = await consent.text();
+    assert.match(html, /e2e-public-client/);
+    assert.match(html, /127\.0\.0\.1:8765\/callback/);
+    assert.match(html, /projects/);
+    const state = /name="state" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const response = await fetch(new URL("/oauth/consent", baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ state, decision: "allow" }),
+      redirect: "manual",
+    });
     assert.equal(response.status, 302);
     const location = response.headers.get("location") ?? "";
     assert.match(location, /\/authorize/);
@@ -213,6 +272,7 @@ describe("configured playground", { timeout: 90_000 }, () => {
         redirect_uri: "http://127.0.0.1:8765/callback",
         client_id: clientId,
         code_verifier: "f".repeat(50),
+        resource: `${baseUrl}/mcp`,
       }),
     });
     assert.equal(burned.status, 400);
@@ -229,6 +289,7 @@ describe("configured playground", { timeout: 90_000 }, () => {
         redirect_uri: "http://127.0.0.1:8765/callback",
         client_id: clientId,
         code_verifier: session.verifier,
+        resource: `${baseUrl}/mcp`,
       }),
     });
     assert.equal(tokenResponse.status, 200);
@@ -309,14 +370,38 @@ describe("configured playground", { timeout: 90_000 }, () => {
         grant_type: "refresh_token",
         refresh_token: token.refresh_token ?? "",
         client_id: clientId,
+        resource: `${baseUrl}/mcp`,
       }),
     });
     assert.equal(refreshed.status, 200);
-    const next = (await refreshed.json()) as { access_token?: string };
+    const next = (await refreshed.json()) as { access_token?: string; refresh_token?: string };
     assert.equal(typeof next.access_token, "string");
     assert.notEqual(next.access_token, accessToken);
     const still = await toolJson<{ items: unknown[] }>(baseUrl, "project_list", {}, next.access_token);
     assert.deepEqual(still.items, []);
+
+    const reused = await fetch(new URL("/oauth/token", baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: token.refresh_token ?? "",
+        client_id: clientId,
+        resource: `${baseUrl}/mcp`,
+      }),
+    });
+    assert.equal(reused.status, 400);
+    const successor = await fetch(new URL("/oauth/token", baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: next.refresh_token ?? "",
+        client_id: clientId,
+        resource: `${baseUrl}/mcp`,
+      }),
+    });
+    assert.equal(successor.status, 400);
 
     const written = logs();
     assert.equal(written.includes(githubStubMarkers.token), false);
@@ -372,7 +457,6 @@ async function startEntry(extra: Record<string, string>): Promise<{
 }> {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const dir = mkdtempSync(path.join(tmpdir(), "furniture-e2e-"));
   let output = "";
   const child = spawn(process.execPath, [entry], {
     cwd: root,
@@ -382,7 +466,6 @@ async function startEntry(extra: Record<string, string>): Promise<{
       HOST: "127.0.0.1",
       PUBLIC_BASE_URL: baseUrl,
       GIT_SHA: "e2e-revision",
-      PROJECT_STORE_PATH: path.join(dir, "projects.json"),
       ...extra,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -409,7 +492,6 @@ async function startEntry(extra: Record<string, string>): Promise<{
     logs: () => output,
     stop: async () => {
       await stopChild(child);
-      rmSync(dir, { recursive: true, force: true });
     },
   };
 }
@@ -498,7 +580,19 @@ async function login(
   url.searchParams.set("state", state);
   url.searchParams.set("resource", `${baseUrl}/mcp`);
 
-  const toIdp = await fetch(url, { redirect: "manual" });
+  const consent = await fetch(url, { redirect: "manual" });
+  assert.equal(consent.status, 200);
+  const html = await consent.text();
+  assert.match(html, /projects/);
+  assert.match(html, /127\.0\.0\.1:8765\/callback/);
+  const consentState = /name="state" value="([^"]+)"/.exec(html)?.[1] ?? "";
+  assert.ok(consentState);
+  const toIdp = await fetch(new URL("/oauth/consent", baseUrl), {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ state: consentState, decision: "allow" }),
+    redirect: "manual",
+  });
   assert.equal(toIdp.status, 302);
   const idp = toIdp.headers.get("location");
   assert.ok(idp);
@@ -516,6 +610,7 @@ async function login(
   assert.equal(back.status, 302);
   const client = new URL(back.headers.get("location") ?? "http://127.0.0.1/missing");
   assert.equal(client.searchParams.get("state"), state);
+  assert.equal(client.searchParams.get("iss"), baseUrl);
   const code = client.searchParams.get("code");
   assert.ok(code);
   return { code, verifier };
@@ -528,12 +623,17 @@ async function toolJson<T>(baseUrl: string, name: string, args: Record<string, u
     token,
   );
   assert.equal(response.status, 200, JSON.stringify(response.body));
-  const body = response.body as { result?: { isError?: boolean; content?: Array<{ text?: string }> }; error?: { message?: string } };
+  const body = response.body as {
+    result?: { isError?: boolean; content?: Array<{ text?: string }>; structuredContent?: unknown };
+    error?: { message?: string };
+  };
   assert.equal(body.error, undefined);
   assert.notEqual(body.result?.isError, true, body.result?.content?.[0]?.text);
   const text = body.result?.content?.[0]?.text;
   assert.equal(typeof text, "string");
-  return JSON.parse(text ?? "{}") as T;
+  const parsed = JSON.parse(text ?? "{}") as T;
+  assert.deepEqual(body.result?.structuredContent, parsed);
+  return parsed;
 }
 
 async function postMcp(

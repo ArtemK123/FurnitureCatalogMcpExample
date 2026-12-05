@@ -111,7 +111,7 @@ export async function projectAdd(
   const priceCents = variant?.priceCents ?? product.priceCents;
   const currency = variant?.currency ?? product.currency;
   if (currency !== "USD") throw new ToolFailure("This playground only totals USD prices.");
-  const saved = deps.projects.add(owner, {
+  const saved = await deps.projects.add(owner, {
     id: product.id,
     handle: product.handle,
     title: product.title,
@@ -132,7 +132,7 @@ export async function projectRemove(
 ): Promise<Record<string, unknown>> {
   const owner = requireProjectUser(actor?.userId ?? null, deps.signInConfigured);
   if (!input.id && !input.handle) throw new ToolFailure("Pass a product id or a handle.");
-  const removed = deps.projects.remove(owner, {
+  const removed = await deps.projects.remove(owner, {
     ...(input.id ? { id: input.id } : {}),
     ...(input.handle ? { handle: input.handle } : {}),
     ...(input.variantId?.trim() ? { variantId: input.variantId.trim() } : {}),
@@ -140,14 +140,19 @@ export async function projectRemove(
   return { ...accountFields(owner, actor), removed: publish(removed) };
 }
 
-export function projectList(deps: ToolDeps, actor: ProjectActor | null): Record<string, unknown> {
+export async function projectList(deps: ToolDeps, actor: ProjectActor | null): Promise<Record<string, unknown>> {
   const owner = requireProjectUser(actor?.userId ?? null, deps.signInConfigured);
-  return { ...accountFields(owner, actor), items: deps.projects.list(owner).map(publish) };
+  const items = await deps.projects.list(owner);
+  return { ...accountFields(owner, actor), items: items.map(publish) };
 }
 
-export function projectTotal(deps: ToolDeps, actor: ProjectActor | null): Record<string, unknown> {
+export async function projectTotal(deps: ToolDeps, actor: ProjectActor | null): Promise<Record<string, unknown>> {
   const owner = requireProjectUser(actor?.userId ?? null, deps.signInConfigured);
-  return { ...accountFields(owner, actor), currency: "USD", amount: formatCents(deps.projects.totalCents(owner)) };
+  return {
+    ...accountFields(owner, actor),
+    currency: "USD",
+    amount: formatCents(await deps.projects.totalCents(owner)),
+  };
 }
 
 export function toolFailureMessage(error: unknown): string | null {

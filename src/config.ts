@@ -1,6 +1,3 @@
-import { randomBytes } from "node:crypto";
-import path from "node:path";
-
 const GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
 const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
 const GITHUB_USER_URL = "https://api.github.com/user";
@@ -23,7 +20,8 @@ export type AppConfig = {
   publicClientRedirectUris: string[];
   extraHosts: string[];
   revision: string;
-  projectStorePath: string;
+  databaseUrl: string | null;
+  trustCaddyForwardedFor: boolean;
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -49,7 +47,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     publicClientRedirectUris: splitList(env.OAUTH_PUBLIC_CLIENT_REDIRECT_URIS),
     extraHosts: splitList(env.ALLOWED_HOSTS),
     revision: blankToNull(env.GIT_SHA) ?? "unknown",
-    projectStorePath: blankToNull(env.PROJECT_STORE_PATH) ?? path.join(process.cwd(), "data", "projects.json"),
+    databaseUrl: blankToNull(env.DATABASE_URL),
+    trustCaddyForwardedFor: env.TRUST_CADDY_FORWARDED_FOR === "1",
   };
 }
 
@@ -107,6 +106,6 @@ function readBase(value: string | undefined, port: number): string {
 
 function jwtKey(value: string | undefined): Uint8Array {
   const raw = value?.trim();
-  if (raw) return new TextEncoder().encode(raw);
-  return randomBytes(32);
+  if (!raw) throw new Error("JWT_SECRET is required.");
+  return new TextEncoder().encode(raw);
 }

@@ -110,7 +110,7 @@ Result:
 
 ### SPEC-06 get_furniture errors
 
-- Neither `id` nor `handle`: error text asking for one of them.
+- Neither `id` nor `handle`: the tool schema rejects the call. The message asks for a product id or a handle. `project_remove` uses the same schema rule.
 - Unknown id and handle: `I could not find that piece in the catalog.`
 - Catalog network or GraphQL failure: a short error. The upstream body is not pasted through.
 
@@ -120,7 +120,7 @@ The GraphQL documents only read products. They do not call the mock cart or chec
 
 ## Project list
 
-The list is a file keyed by the signed-in user id (the GitHub numeric id in the JWT `sub`). The path is `PROJECT_STORE_PATH`, or `data/projects.json` when that is unset. A new file is empty (SPEC-14). Restarting the process keeps the lines when that file is still there.
+The list is keyed by the signed-in user id (the GitHub numeric id in the JWT `sub`). When `DATABASE_URL` is set, the rows live in Postgres (SPEC-14). A new store is empty. Restarting the process keeps the lines when that database is still there. Quantity and the snapshotted unit price are columns on the row. Adding or removing a line runs in one database transaction. Without `DATABASE_URL`, the same repository keeps the rows in memory for this process only. The tests use that.
 
 One line per product id and variant id (SPEC-27). `quantity` is a whole number from 1 to 99 and defaults to 1. Adding the same product and variant again adds to the quantity, returns `alreadyThere: true`, and does not create a second line. The snapshotted USD unit price is the chosen variant's price at the first add. A later add does not replace that snapshot. When `variantId` is omitted and the product has USD variants, the lowest-priced variant is chosen, and ties break by variant id. The total is the sum of unit price times quantity.
 
@@ -179,7 +179,7 @@ This process is the authorization server. GitHub is only the login identity prov
 
 ### SPEC-17 Authorization server metadata (RFC 8414)
 
-`GET /.well-known/oauth-authorization-server` returns the issuer, `authorization_endpoint` (`/oauth/authorize`), `token_endpoint` (`/oauth/token`), `registration_endpoint` (`/oauth/register`), response type `code`, grants `authorization_code` and `refresh_token`, `code_challenge_methods_supported: ["S256"]`, and `token_endpoint_auth_methods_supported: ["none"]`.
+`GET /.well-known/oauth-authorization-server` returns the issuer, `authorization_endpoint` (`/oauth/authorize`), `token_endpoint` (`/oauth/token`), `registration_endpoint` (`/oauth/register`), response type `code`, grants `authorization_code` and `refresh_token`, `code_challenge_methods_supported: ["S256"]`, `token_endpoint_auth_methods_supported: ["none"]`, and `authorization_response_iss_parameter_supported: true`.
 
 ### SPEC-18 Dynamic client registration (RFC 7591)
 
@@ -187,11 +187,13 @@ This process is the authorization server. GitHub is only the login identity prov
 
 Success is `201` with `client_id`, `redirect_uris`, `grant_types`, `response_types: ["code"]`, and `token_endpoint_auth_method: "none"`.
 
-Registrations live in memory and disappear on restart.
+Registrations live in memory. A dynamic client expires after seven days, the same horizon as a refresh token, and an expired client is rejected. The configured `OAUTH_PUBLIC_CLIENT_ID` does not expire. A restart drops registrations. `POST /oauth/register` allows 30 calls per IP per 10 minutes. `POST /mcp` allows 300 calls per IP per minute. The 429 body is `{ "error": "too_many_requests", "error_description": "Slow down and try again." }`. Counts reset when the process restarts. `X-Forwarded-For` is used only when `TRUST_CADDY_FORWARDED_FOR=1`.
 
 ### SPEC-19 PKCE S256
 
 `/oauth/authorize` requires `response_type=code`, `code_challenge`, and `code_challenge_method=S256`. `plain` or a missing challenge redirects back with `error=invalid_request` when the redirect URL is one I already trust. Otherwise I return 400 and do not redirect.
+
+When the request is valid, I do not send the browser to GitHub yet. I return a page that names the client, the redirect URL, and the `projects` scope. A POST to `/oauth/consent` with `decision=allow` continues to GitHub. Decline redirects back with `access_denied`. PKCE and the caller's `state` are unchanged.
 
 The token request must send `code_verifier`. I check `BASE64URL(SHA256(verifier))` against the challenge. A mismatch is `invalid_grant` and the code is burned.
 
@@ -219,9 +221,13 @@ The JWT `sub` is the GitHub numeric user id. The JWT also carries `login`, the G
 
 The response sets `Cache-Control: no-store`.
 
+The authorization redirect, including errors, adds `iss` set to the issuer (RFC 9207).
+
+`resource` is required on `/oauth/authorize` and on `/oauth/token`. It must be `<origin>/mcp`. A missing or different resource is `invalid_target`.
+
 ### SPEC-26 Refresh tokens
 
-`grant_type=refresh_token` rotates the refresh token and returns a new JWT. Refresh tokens live in memory for up to seven days and die on restart. A used refresh token cannot be reused.
+`grant_type=refresh_token` rotates the refresh token and returns a new JWT. Refresh tokens last up to seven days. When `DATABASE_URL` is set they live in Postgres and survive a process restart. Access tokens stay JWTs signed by `JWT_SECRET`. Presenting a refresh token that was already rotated returns `invalid_grant` and revokes the rest of that family, including the successor.
 
 ### SPEC-28 GitHub URLs are configuration
 
@@ -232,12 +238,14 @@ The response sets `Cache-Control: no-store`.
 | Case | What I do |
 | --- | --- |
 | Unknown `client_id`, or a redirect URL I will not use | 400 JSON, no redirect |
-| PKCE, state, scope, or resource problem, and the redirect URL is allowed | Redirect with `error` and the caller's `state` |
+| PKCE, state, scope, or resource problem, and the redirect URL is allowed | Redirect with `error`, the caller's `state`, and `iss` |
 | GitHub env vars unset | Redirect `server_error` with `Sign-in is not configured on this server.` |
 | GitHub login declined | Redirect `access_denied` |
 | Expired login attempt | 400 JSON |
 
-`resource`, when sent, must be `<origin>/mcp`. The scope is `projects` or empty.
+`resource` is required and must be `<origin>/mcp`. The scope is `projects` or empty.
+
+Tool results for `find_furniture`, `get_furniture`, `project_add`, `project_remove`, `project_list`, and `project_total` publish an output schema. The call returns `structuredContent` and the same JSON as text.
 
 ## What I do not do
 

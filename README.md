@@ -59,7 +59,7 @@ Or:
 docker compose up --build
 ```
 
-`compose.yml` runs `node dist/index.js` inside the image. It does not bake in a GitHub secret.
+`compose.yml` runs `node dist/index.js` inside the image, next to a Postgres container. It does not bake in a GitHub secret. The password in that file is only for local compose.
 
 ## Environment
 
@@ -76,13 +76,14 @@ Copy `.env.example` and fill in what you need. Empty means the default.
 | `GITHUB_AUTHORIZE_URL` | GitHub's authorize URL | Login redirect. |
 | `GITHUB_TOKEN_URL` | GitHub's access-token URL | Code exchange. Tests point this at a stub. |
 | `GITHUB_USER_URL` | `https://api.github.com/user` | Where I read the numeric user id and the login. |
-| `JWT_SECRET` | random, per process | HMAC key for our JWT. Set it, or let the host read it from SSM, so tokens keep verifying after a restart. |
+| `JWT_SECRET` | required | HMAC key for our JWT. The process will not start without it, and it will not invent a random key. On the instance this comes from SSM. |
 | `JWT_TTL_SECONDS` | `900` | About 15 minutes. |
-| `OAUTH_PUBLIC_CLIENT_ID` | empty | A public client id for a caller that cannot register. |
+| `OAUTH_PUBLIC_CLIENT_ID` | empty | A public client id for a caller that cannot register. It does not expire. |
 | `OAUTH_PUBLIC_CLIENT_REDIRECT_URIS` | empty | Comma-separated exact redirect URLs. Empty allows https, loopback http, and `cursor:` / `vscode:` for that one id. |
 | `ALLOWED_HOSTS` | empty | Extra `Host` names, comma-separated. `localhost`, `127.0.0.1`, and the `PUBLIC_BASE_URL` host are always allowed. |
 | `GIT_SHA` | `unknown` | Reported as `revision` on `GET /health`. The image build and the deploy script set it to the commit they built. |
-| `PROJECT_STORE_PATH` | `data/projects.json` | File for project lines, keyed by the GitHub user id. |
+| `DATABASE_URL` | empty | Postgres URL for project lines and refresh-token families. Empty keeps both in this process only, which is what the tests do. `compose.yml` points at the Postgres container. |
+| `TRUST_CADDY_FORWARDED_FOR` | empty | Set to `1` when Caddy is the proxy, so rate limits use the client address Caddy put in `X-Forwarded-For`. Otherwise the socket address is used. |
 
 Do not commit a filled-in `.env`.
 
@@ -110,12 +111,12 @@ This process is both the MCP server and a small OAuth 2.1 authorization server. 
 
 1. The caller reads `/.well-known/oauth-protected-resource`, then `/.well-known/oauth-authorization-server`.
 2. It registers at `POST /oauth/register`, or it reuses `OAUTH_PUBLIC_CLIENT_ID`.
-3. It opens `/oauth/authorize` with a PKCE S256 challenge.
-4. I send the browser to GitHub and ask for `read:user`.
+3. It opens `/oauth/authorize` with a PKCE S256 challenge and `resource` set to this server's `/mcp` URL.
+4. I show a consent page that names the client, the redirect URL, and the `projects` scope. Continue posts that page, and only then do I send the browser to GitHub for `read:user`.
 5. GitHub returns to `/oauth/github/callback`.
-6. I trade GitHub's code for a numeric user id and a login, forget GitHub's access token, and redirect back with a code of my own.
-7. The caller posts that code and the PKCE verifier to `/oauth/token`.
-8. I return a JWT that lasts about 15 minutes, and a refresh token that lives until this process exits.
+6. I trade GitHub's code for a numeric user id and a login, forget GitHub's access token, and redirect back with a code of my own. That redirect includes `iss`.
+7. The caller posts that code, the PKCE verifier, and the same `resource` to `/oauth/token`.
+8. I return a JWT that lasts about 15 minutes, and a refresh token. The JWT is signed with `JWT_SECRET`. The refresh token is stored in Postgres when `DATABASE_URL` is set, for up to seven days, and it survives a process restart. Using an old refresh token after it has been rotated revokes the whole family.
 9. Project tools want `Authorization: Bearer <jwt>`.
 
 Create the GitHub OAuth app **after** the server has a public HTTPS URL. The authorization callback URL is:
@@ -126,7 +127,11 @@ https://<that-host>/oauth/github/callback
 
 I don't put a client secret in the repo. Put the id and secret in the environment. If they are missing, project tools explain that sign-in is not configured, and search still works.
 
-Projects are keyed by that GitHub user id. The file at `PROJECT_STORE_PATH` keeps them across a process restart. Refresh tokens still live in memory.
+Projects are keyed by that GitHub user id. With `DATABASE_URL` set, the lines live in Postgres: quantity and the first snapshotted unit price stay across a process restart. Adding the same variant again increases the quantity and keeps that first price. The same database holds refresh-token families. Without `DATABASE_URL`, both stay in this process, which is how the unit tests and the end-to-end test run.
+
+`POST /oauth/register` allows 30 registrations per IP per 10 minutes. `POST /mcp` allows 300 posts per IP per minute. Past that I answer `429` with a short JSON body. The counts live in this process and reset on restart. A registered client expires after seven days. The configured public client id does not.
+
+Search results and project results include `structuredContent` plus the same JSON as text. `get_furniture` and `project_remove` need an id or a handle in the tool schema.
 
 ## Environments
 
@@ -138,7 +143,7 @@ Stage and prod are the two running environments. Stage apply runs after the test
 - `/furniture-catalog-mcp/<stage|prod>/github-client-secret`
 - `/furniture-catalog-mcp/<stage|prod>/jwt-secret`
 
-User-data and the deploy script read those parameters. If the GitHub pair is missing, `signInConfigured` is false and project tools say sign-in is not configured. Search still works. The names in the table are the hosts in use today. The first apply that attaches the Elastic IP keeps that address from then on, and `terraform output https_origin` is the stable name.
+User-data and the deploy script read those parameters. A missing, empty, or placeholder value fails the deploy. The new container is not started with sign-in off or with a made-up JWT secret. `ci-deploy.sh` also requires `/health` to report `signInConfigured` true for the commit it just shipped. Locally, leaving the GitHub pair empty still turns sign-in off and search still works. The names in the table are the hosts in use today. The first apply that attaches the Elastic IP keeps that address from then on, and `terraform output https_origin` is the stable name.
 
 | Environment | Origin | MCP |
 | --- | --- | --- |
@@ -166,6 +171,6 @@ The state bucket, the GitHub OIDC provider, and `furniture-catalog-mcp-gha` are 
 
 Port 22 stays closed unless you set `allowed_ssh_cidr`. `key_name` is optional. State files, `*.tfvars`, and `*.pem` are gitignored.
 
-On first boot, user-data waits until the public address is the Elastic IP, builds this repo's image, and starts `node dist/index.js`. Caddy terminates TLS for that sslip.io origin and redirects HTTP to HTTPS. `PUBLIC_BASE_URL` is that HTTPS origin. The container receives GitHub client id, client secret, and `JWT_SECRET` only when the SSM parameters above are set. A change under `src/` is shipped by the deploy script, which rebuilds the container on the existing instance. The Elastic IP and the project volume stay. `user_data_replace_on_change` is false, so editing user-data does not replace the instance by itself. The project lines live on the attached volume at `/var/lib/furniture-catalog/projects.json`.
+On first boot, user-data waits until the public address is the Elastic IP, builds this repo's image, and starts `node dist/index.js`. Caddy terminates TLS for that sslip.io origin and redirects HTTP to HTTPS. `PUBLIC_BASE_URL` is that HTTPS origin. The deploy script starts Postgres 16 in a container on the same instance, with a Docker volume so the data outlives the app container, and passes `DATABASE_URL` into the app. That database holds project lines and refresh tokens. It is not RDS. The app container receives the GitHub client id, client secret, and `JWT_SECRET` from SSM. A change under `src/` is shipped by the deploy script, which rebuilds the app container on the existing instance and leaves Postgres running. The Elastic IP stays. `user_data_replace_on_change` is false, so editing user-data does not replace the instance by itself. Caddy sets `X-Forwarded-For` to the caller, and the app trusts that header only when the deploy turns that on.
 
 More detail is in [docs/architecture.md](docs/architecture.md).

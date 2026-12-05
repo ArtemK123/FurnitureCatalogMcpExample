@@ -29,6 +29,11 @@ describe("deploy contract", () => {
     assert.match(deployApp, /GIT_SHA=/);
     assert.match(deployApp, /sign-in parameters present/);
     assert.match(deployApp, /sign-in parameters absent/);
+    assert.match(deployApp, /furniture-catalog-postgres/);
+    assert.match(deployApp, /DATABASE_URL=/);
+    assert.match(ciDeploy, /signInConfigured/);
+    assert.match(tests, /GHSA-mrhx-c7xc-m3w5/);
+    assert.match(tests, /check-audit\.mjs/);
     assert.doesNotMatch(deployApp, /echo .*(github_secret|GITHUB_CLIENT_SECRET|jwt_secret)/);
     assert.match(readme, /signInConfigured/);
     assert.match(readme, /\/furniture-catalog-mcp\/<stage\|prod>\/github-client-secret/);

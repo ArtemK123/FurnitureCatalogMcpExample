@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { Server } from "node:http";
 import { signAccessToken } from "../../src/auth/jwt.js";
 import { createAuthService } from "../../src/auth/service.js";
 import type { Catalog, CatalogProduct } from "../../src/catalog/types.js";
 import { loadConfig, mcpResource } from "../../src/config.js";
+import { createMemoryDatabase, type AppDatabase } from "../../src/db/memory.js";
 import { createApp } from "../../src/http/app.js";
 import { createProjectStore } from "../../src/projects/store.js";
 
@@ -39,15 +37,14 @@ const chair: CatalogProduct = {
 describe("HTTP project lists", () => {
   let baseUrl = "";
   let stop = async () => {};
-  let storePath = "";
+  let database: AppDatabase = createMemoryDatabase();
   let tokenA = "";
   let tokenB = "";
 
   before(async () => {
     const port = await freePort();
     baseUrl = `http://127.0.0.1:${port}`;
-    const dir = mkdtempSync(path.join(tmpdir(), "furniture-http-"));
-    storePath = path.join(dir, "projects.json");
+    database = createMemoryDatabase();
     const config = loadConfig({
       PORT: String(port),
       HOST: "127.0.0.1",
@@ -56,20 +53,18 @@ describe("HTTP project lists", () => {
       GITHUB_CLIENT_SECRET: "http-test-secret",
       JWT_SECRET: "http-test-jwt-secret",
       GIT_SHA: "http-test-revision",
-      PROJECT_STORE_PATH: storePath,
     });
     const app = createApp({
       config,
       catalog: catalogOf([chair]),
-      projects: createProjectStore(storePath),
-      auth: createAuthService(config),
+      projects: createProjectStore(database.projects),
+      auth: createAuthService(config, { refreshTokens: database.refreshTokens }),
     });
     const server = await listen(app, port);
     stop = async () => {
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
       });
-      rmSync(dir, { recursive: true, force: true });
     };
     tokenA = await signAccessToken({
       secret: config.jwtSecret,
@@ -161,10 +156,10 @@ describe("HTTP project lists", () => {
     assert.equal(mine.items.length, 1);
     assert.equal(mine.items[0]?.quantity, 4);
 
-    const reloaded = createProjectStore(storePath);
-    assert.equal(reloaded.list("111")[0]?.quantity, 4);
-    assert.deepEqual(reloaded.list("222"), []);
-    assert.equal(reloaded.totalCents("111"), 91_600);
+    const reloaded = createProjectStore(database.projects);
+    assert.equal((await reloaded.list("111"))[0]?.quantity, 4);
+    assert.deepEqual(await reloaded.list("222"), []);
+    assert.equal(await reloaded.totalCents("111"), 91_600);
   });
 });
 

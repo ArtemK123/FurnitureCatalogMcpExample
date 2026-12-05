@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import { loadConfig } from "../../src/config.js";
+import { createMemoryDatabase } from "../../src/db/memory.js";
+import { ACCOUNT_TTL_MS } from "../../src/auth/ttl.js";
 import { exchangeGithubCode, GITHUB_CALLBACK_PATH } from "../../src/auth/github.js";
 import { SignJWT } from "jose";
 import { authorizationServerMetadata, protectedResourceMetadata } from "../../src/auth/metadata.js";
@@ -53,6 +55,11 @@ describe("oauth service", () => {
     assert.equal(server.registration_endpoint, `${BASE}/oauth/register`);
     assert.deepEqual(server.code_challenge_methods_supported, ["S256"]);
     assert.deepEqual(server.token_endpoint_auth_methods_supported, ["none"]);
+    assert.equal(server.authorization_response_iss_parameter_supported, true);
+  });
+
+  it("refuses to boot without JWT_SECRET", () => {
+    assert.throws(() => loadConfig({}), /JWT_SECRET/);
   });
 
   it("SPEC-18 registers a public client and rejects a non-loopback http redirect", () => {
@@ -89,6 +96,7 @@ describe("oauth service", () => {
     if (started.type === "redirect") {
       const url = new URL(started.location);
       assert.equal(url.searchParams.get("error"), "invalid_request");
+      assert.equal(url.searchParams.get("iss"), BASE);
       assert.equal(url.searchParams.get("code"), null);
     }
   });
@@ -97,19 +105,18 @@ describe("oauth service", () => {
     const auth = service();
     const verifier = "b".repeat(50);
     const challenge = createHash("sha256").update(verifier).digest("base64url");
-    const started = auth.startAuthorize({
-      response_type: "code",
-      client_id: "cursor-public",
-      redirect_uri: REDIRECT,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      state: "client-state",
-      scope: "projects",
-      resource: `${BASE}/mcp`,
-    });
-    assert.equal(started.type, "redirect");
-    if (started.type !== "redirect") return;
-    const github = new URL(started.location);
+    const github = new URL(
+      consented(auth, {
+        response_type: "code",
+        client_id: "cursor-public",
+        redirect_uri: REDIRECT,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        state: "client-state",
+        scope: "projects",
+        resource: `${BASE}/mcp`,
+      }),
+    );
     assert.equal(github.searchParams.get("scope"), "read:user");
     assert.match(github.searchParams.get("redirect_uri") ?? "", new RegExp(`${GITHUB_CALLBACK_PATH}$`));
 
@@ -130,32 +137,35 @@ describe("oauth service", () => {
       redirect_uri: REDIRECT,
       client_id: "cursor-public",
       code_verifier: "c".repeat(50),
+      resource: `${BASE}/mcp`,
     });
     assert.equal(bad.status, 400);
     assert.equal(bad.body.error, "invalid_grant");
     assert.equal("access_token" in bad.body, false);
 
-    const again = auth.startAuthorize({
+    const again = consented(auth, {
       response_type: "code",
       client_id: "cursor-public",
       redirect_uri: REDIRECT,
       code_challenge: challenge,
       code_challenge_method: "S256",
       state: "client-state-2",
+      resource: `${BASE}/mcp`,
     });
-    if (again.type !== "redirect") throw new Error("expected a redirect");
-    const second = auth.finishLogin(new URL(again.location).searchParams.get("state") ?? "", {
+    const second = auth.finishLogin(new URL(again).searchParams.get("state") ?? "", {
       userId: "4242",
       login: "playground",
     });
     if (second.type !== "redirect") throw new Error("expected a code");
     const goodCode = new URL(second.location).searchParams.get("code");
+    assert.equal(new URL(second.location).searchParams.get("iss"), BASE);
     const token = await auth.exchangeToken({
       grant_type: "authorization_code",
       code: goodCode ?? "",
       redirect_uri: REDIRECT,
       client_id: "cursor-public",
       code_verifier: verifier,
+      resource: `${BASE}/mcp`,
     });
     assert.equal(token.status, 200);
     assert.equal(token.body.expires_in, 900);
@@ -183,6 +193,7 @@ describe("oauth service", () => {
       grant_type: "refresh_token",
       refresh_token: typeof refreshToken === "string" ? refreshToken : "",
       client_id: "cursor-public",
+      resource: `${BASE}/mcp`,
     });
     assert.equal(refreshed.status, 200);
     assert.equal(typeof refreshed.body.access_token, "string");
@@ -203,6 +214,167 @@ describe("oauth service", () => {
     const legacyClaims = await auth.verifyAccessToken(legacy);
     assert.equal(legacyClaims?.extra?.userId, "4242");
     assert.equal(legacyClaims?.extra?.login, undefined);
+
+    const reused = await auth.exchangeToken({
+      grant_type: "refresh_token",
+      refresh_token: typeof refreshToken === "string" ? refreshToken : "",
+      client_id: "cursor-public",
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(reused.status, 400);
+    assert.equal(reused.body.error, "invalid_grant");
+    const successor = refreshed.body.refresh_token;
+    const afterReuse = await auth.exchangeToken({
+      grant_type: "refresh_token",
+      refresh_token: typeof successor === "string" ? successor : "",
+      client_id: "cursor-public",
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(afterReuse.status, 400);
+    assert.equal(afterReuse.body.error, "invalid_grant");
+  });
+
+  it("rejects a missing resource on authorize and on the token endpoint", async () => {
+    const auth = service();
+    const challenge = createHash("sha256").update("d".repeat(50)).digest("base64url");
+    const started = auth.startAuthorize({
+      response_type: "code",
+      client_id: "cursor-public",
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "client-state",
+    });
+    assert.equal(started.type, "redirect");
+    if (started.type !== "redirect") return;
+    const denied = new URL(started.location);
+    assert.equal(denied.searchParams.get("error"), "invalid_target");
+    assert.equal(denied.searchParams.get("iss"), BASE);
+
+    const token = await auth.exchangeToken({
+      grant_type: "refresh_token",
+      refresh_token: "not-a-token",
+      client_id: "cursor-public",
+    });
+    assert.equal(token.status, 400);
+    assert.equal(token.body.error, "invalid_target");
+  });
+
+  it("expires a dynamic client after seven days and keeps the configured public client", () => {
+    let clock = Date.now();
+    const auth = createAuthService(
+      loadConfig({
+        PUBLIC_BASE_URL: BASE,
+        GITHUB_CLIENT_ID: "github-id-example",
+        GITHUB_CLIENT_SECRET: "github-secret-example",
+        GITHUB_AUTHORIZE_URL: "https://github.example/authorize",
+        OAUTH_PUBLIC_CLIENT_ID: "cursor-public",
+        JWT_SECRET: "unit-test-jwt-secret",
+      }),
+      { now: () => clock },
+    );
+    const created = auth.register({
+      redirect_uris: [REDIRECT],
+      token_endpoint_auth_method: "none",
+      client_name: "week-old",
+    });
+    assert.equal(created.status, 201);
+    const clientId = String(created.body.client_id);
+    const challenge = createHash("sha256").update("d".repeat(50)).digest("base64url");
+    const fresh = auth.startAuthorize({
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "still-here",
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(fresh.type, "html");
+    clock += ACCOUNT_TTL_MS + 1;
+    const expired = auth.startAuthorize({
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "too-late",
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(expired.type, "json");
+    if (expired.type === "json") assert.equal(expired.body.error, "invalid_client");
+    const pub = auth.startAuthorize({
+      response_type: "code",
+      client_id: "cursor-public",
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "public-still",
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(pub.type, "html");
+  });
+
+  it("rotates a refresh token from a new service on the same store, then reuse revokes the family", async () => {
+    const database = createMemoryDatabase();
+    const config = loadConfig({
+      PUBLIC_BASE_URL: BASE,
+      GITHUB_CLIENT_ID: "github-id-example",
+      GITHUB_CLIENT_SECRET: "github-secret-example",
+      GITHUB_AUTHORIZE_URL: "https://github.example/authorize",
+      OAUTH_PUBLIC_CLIENT_ID: "cursor-public",
+      JWT_SECRET: "unit-test-jwt-secret",
+    });
+    const first = createAuthService(config, { refreshTokens: database.refreshTokens });
+    const verifier = "h".repeat(50);
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const github = consented(first, {
+      response_type: "code",
+      client_id: "cursor-public",
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "persist",
+      resource: `${BASE}/mcp`,
+    });
+    const finished = first.finishLogin(new URL(github).searchParams.get("state") ?? "", {
+      userId: "7",
+      login: "kept",
+    });
+    if (finished.type !== "redirect") throw new Error("expected a code");
+    const code = new URL(finished.location).searchParams.get("code") ?? "";
+    const token = await first.exchangeToken({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: REDIRECT,
+      client_id: "cursor-public",
+      code_verifier: verifier,
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(token.status, 200);
+    const refreshToken = String(token.body.refresh_token);
+    const second = createAuthService(config, { refreshTokens: database.refreshTokens });
+    const rotated = await second.exchangeToken({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: "cursor-public",
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(rotated.status, 200);
+    const reused = await first.exchangeToken({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: "cursor-public",
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(reused.body.error, "invalid_grant");
+    const successor = await second.exchangeToken({
+      grant_type: "refresh_token",
+      refresh_token: String(rotated.body.refresh_token),
+      client_id: "cursor-public",
+      resource: `${BASE}/mcp`,
+    });
+    assert.equal(successor.body.error, "invalid_grant");
   });
 
   it("SPEC-20 keeps the GitHub login and drops the access token", async () => {
@@ -235,6 +407,24 @@ describe("oauth service", () => {
     }
   });
 });
+
+function consented(
+  auth: ReturnType<typeof createAuthService>,
+  query: Record<string, string | undefined>,
+): string {
+  const started = auth.startAuthorize(query);
+  assert.equal(started.type, "html");
+  if (started.type !== "html") throw new Error("expected a consent page");
+  assert.match(started.body, /projects/);
+  assert.match(started.body, /127\.0\.0\.1:8765\/callback/);
+  if (query.client_id) assert.match(started.body, new RegExp(query.client_id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  const state = /name="state" value="([^"]+)"/.exec(started.body)?.[1] ?? "";
+  assert.ok(state);
+  const confirmed = auth.confirmConsent(state);
+  assert.equal(confirmed.type, "redirect");
+  if (confirmed.type !== "redirect") throw new Error("expected GitHub");
+  return confirmed.location;
+}
 
 function service() {
   return createAuthService(

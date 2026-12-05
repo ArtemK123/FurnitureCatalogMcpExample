@@ -112,12 +112,6 @@ jobs:
           cache: npm
       - name: Install
         run: npm ci
-      # High GHSA-mrhx-c7xc-m3w5 stays open: the patch is Zod 4 and the MCP SDK is on Zod 3.
+      # Fail on high and critical. GHSA-mrhx-c7xc-m3w5 is excluded: it is Zod 3 via the MCP SDK, and Zod 4 is a breaking SDK dependency.
       - name: Dependency audit
-        run: |
-          {
-            echo "### Dependency audit"
-            echo
-            echo "GHSA-mrhx-c7xc-m3w5 is high. The patched release is Zod 4, which this server does not take because the MCP SDK is on Zod 3."
-          } >> "$GITHUB_STEP_SUMMARY"
-          npm audit --audit-level=critical
+        run: node scripts/check-audit.mjs

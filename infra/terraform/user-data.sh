@@ -85,7 +85,9 @@ cat > /etc/caddy/Caddyfile <<EOF
 }
 
 ${host} {
-	reverse_proxy 127.0.0.1:3000
+	reverse_proxy 127.0.0.1:3000 {
+		header_up X-Forwarded-For {http.request.remote.host}
+	}
 }
 EOF
 

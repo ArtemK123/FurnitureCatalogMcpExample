@@ -10,12 +10,25 @@ import { mountOAuth } from "../auth/routes.js";
 import type { AuthService } from "../auth/service.js";
 import { createFurnitureServer } from "../mcp/server.js";
 import { decideMcpAccess, wwwAuthenticate } from "./access.js";
+import { clientAddress } from "./client-address.js";
+import {
+  createFixedWindowLimiter,
+  MCP_LIMIT,
+  MCP_WINDOW_MS,
+  REGISTER_LIMIT,
+  REGISTER_WINDOW_MS,
+  type RateLimiter,
+} from "./rate-limit.js";
 
 export type AppDeps = {
   config: AppConfig;
   catalog: Catalog;
   projects: ProjectStore;
   auth: AuthService;
+  limits?: {
+    register?: RateLimiter;
+    mcp?: RateLimiter;
+  };
 };
 
 export function createApp(deps: AppDeps): Express {
@@ -39,6 +52,26 @@ export function createApp(deps: AppDeps): Express {
     }
     next();
   });
+
+  const registerLimiter = deps.limits?.register ?? createFixedWindowLimiter(REGISTER_LIMIT, REGISTER_WINDOW_MS);
+  const mcpLimiter = deps.limits?.mcp ?? createFixedWindowLimiter(MCP_LIMIT, MCP_WINDOW_MS);
+  app.use((req, res, next) => {
+    const limited =
+      (req.method === "POST" && req.path === "/oauth/register" && !registerLimiter.allow(clientKey(req))) ||
+      (req.method === "POST" && req.path === "/mcp" && !mcpLimiter.allow(clientKey(req)));
+    if (limited) {
+      res.status(429).json({
+        error: "too_many_requests",
+        error_description: "Slow down and try again.",
+      });
+      return;
+    }
+    next();
+  });
+
+  function clientKey(req: Request): string {
+    return clientAddress(req, deps.config.trustCaddyForwardedFor);
+  }
 
   app.get("/health", (_req, res) => {
     res.json({
