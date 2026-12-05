@@ -126,17 +126,29 @@ I don't put a client secret in the repo. Put the id and secret in the environmen
 
 Projects are keyed by that GitHub user id. They reset when the process restarts.
 
+## Environments
+
+Stage and prod are the two running environments. Stage deploys when changes land on `main`. Prod deploys only from the manual workflow.
+
+| Environment | Origin | MCP |
+| --- | --- | --- |
+| stage | http://ec2-3-236-221-125.compute-1.amazonaws.com | http://ec2-3-236-221-125.compute-1.amazonaws.com/mcp |
+| prod | http://ec2-34-239-180-38.compute-1.amazonaws.com | http://ec2-34-239-180-38.compute-1.amazonaws.com/mcp |
+
 ## Terraform
 
-One `t4g.small` in the default VPC is described under [infra/terraform](infra/terraform). User-data installs Docker and nothing else. I have not applied this.
+One stack under [infra/terraform](infra/terraform), selected by `environment` (`stage` or `prod`). Each one is a `t4g.small` in the default VPC. User-data installs Docker and nothing else. Names and state do not collide: `furniture-catalog-mcp-stage` and `furniture-catalog-mcp-prod`, with state keys `stage/terraform.tfstate` and `prod/terraform.tfstate`.
+
+`.github/workflows/deploy-stage.yml` applies stage on every push to `main`, and can also be started by hand. `.github/workflows/deploy-prod.yml` applies prod only from `workflow_dispatch`. Both assume `furniture-catalog-mcp-gha` through GitHub OIDC.
 
 Use an IAM user, not the account root. With the `catalog-desk` profile:
 
 ```bash
-AWS_PROFILE=catalog-desk terraform -chdir=infra/terraform init
-AWS_PROFILE=catalog-desk terraform -chdir=infra/terraform plan
-AWS_PROFILE=catalog-desk terraform -chdir=infra/terraform apply
+AWS_PROFILE=catalog-desk terraform -chdir=infra/terraform init -backend-config=backend-stage.hcl
+AWS_PROFILE=catalog-desk terraform -chdir=infra/terraform apply -var=environment=stage
 ```
+
+Prod uses `backend-prod.hcl` and `-var=environment=prod`.
 
 Port 22 stays closed unless you set `allowed_ssh_cidr`. `key_name` is optional. State files, `*.tfvars`, and `*.pem` are gitignored.
 

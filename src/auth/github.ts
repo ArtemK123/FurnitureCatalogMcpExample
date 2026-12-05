@@ -45,7 +45,7 @@ export async function exchangeGithubCode(input: {
     accessToken = body.access_token;
   } catch (error) {
     if (error instanceof Error && error.message === "GitHub token exchange failed") throw error;
-    throw new Error("GitHub token exchange failed");
+    throw new Error("GitHub token exchange failed", { cause: error });
   }
 
   try {
@@ -66,6 +66,6 @@ export async function exchangeGithubCode(input: {
     return { userId: String(user.id) };
   } catch (error) {
     if (error instanceof Error && error.message === "GitHub user lookup failed") throw error;
-    throw new Error("GitHub user lookup failed");
+    throw new Error("GitHub user lookup failed", { cause: error });
   }
 }

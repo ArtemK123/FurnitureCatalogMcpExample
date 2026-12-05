@@ -49,18 +49,20 @@ Registrations, authorization codes, refresh tokens, and the JWT signing key (whe
 
 ## AWS shape
 
-`infra/terraform` describes one EC2 instance. I have not applied it from here.
+`infra/terraform` is one stack, selected by `environment` (`stage` or `prod`). Each value is its own `t4g.small`. State is split into `stage/terraform.tfstate` and `prod/terraform.tfstate`, so the two copies do not share a state file.
 
+- Name tags: `furniture-catalog-mcp-stage` and `furniture-catalog-mcp-prod`.
 - Region `us-east-1`, type `t4g.small`, Amazon Linux 2023 arm64.
 - The default VPC and one of its default subnets, with a public IP.
 - Security group: 80 and 443 from anywhere. Port 22 stays closed unless `allowed_ssh_cidr` is set.
 - Root volume gp3, 20 GB. IMDSv2 required (`http_tokens = required`).
 - User-data installs Docker and enables it. It does not copy this app, does not start a container, and does not contain secrets.
-- A `Name` tag uses `project_name` (default `furniture-catalog-mcp`).
+
+Stage deploys when changes land on `main` (`.github/workflows/deploy-stage.yml`). Prod deploys only from the manual workflow `.github/workflows/deploy-prod.yml`. The public links are in the README.
 
 The Node process listens on port 3000. Terraform opens 80 and 443 so I can put a TLS proxy in front later. The proxy and the container are a manual step after `apply`.
 
-Outputs are `public_ip`, `public_dns`, and `instance_id`.
+Outputs are `public_ip`, `public_dns`, `instance_id`, `environment`, and `name`.
 
 ## Tests
 

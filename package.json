@@ -13,6 +13,7 @@
     "start": "node dist/index.js",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "lint": "eslint .",
     "test": "tsx --test test/unit/catalog.test.ts test/unit/projects.test.ts test/unit/access.test.ts test/unit/oauth.test.ts",
     "test:e2e": "npm run build && tsx --test --test-concurrency=1 test/e2e/playground.e2e.ts",
     "stdio": "tsx src/stdio.ts"
@@ -24,9 +25,12 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/express": "^5.0.6",
     "@types/node": "^22.19.1",
+    "eslint": "^10.16.0",
     "tsx": "^4.21.0",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0"
   }
 }
