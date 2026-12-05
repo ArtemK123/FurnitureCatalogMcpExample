@@ -142,8 +142,10 @@ User-data and the deploy script read those parameters. If the GitHub pair is mis
 
 | Environment | Origin | MCP |
 | --- | --- | --- |
-| stage | https://13-220-16-70.sslip.io | https://13-220-16-70.sslip.io/mcp |
-| prod | https://34-204-176-2.sslip.io | https://34-204-176-2.sslip.io/mcp |
+| stage | https://3-228-120-83.sslip.io | https://3-228-120-83.sslip.io/mcp |
+| prod | https://3-217-54-96.sslip.io | https://3-217-54-96.sslip.io/mcp |
+
+The GitHub OAuth app callbacks for those origins are `https://3-228-120-83.sslip.io/oauth/github/callback` and `https://3-217-54-96.sslip.io/oauth/github/callback`. The previous public addresses were assigned automatically, so they could not be kept when the Elastic IPs were attached.
 
 ## Terraform
 
