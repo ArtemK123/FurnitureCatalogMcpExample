@@ -2,11 +2,13 @@ export function consentPage(input: {
   clientLabel: string;
   redirectUri: string;
   scopes: string;
+  githubScope: string;
   state: string;
 }): string {
   const client = escapeHtml(input.clientLabel);
   const redirect = escapeHtml(input.redirectUri);
   const scopes = escapeHtml(input.scopes);
+  const githubScope = escapeHtml(input.githubScope);
   const state = escapeHtml(input.state);
   return `<!DOCTYPE html>
 <html lang="en">
@@ -22,8 +24,10 @@ export function consentPage(input: {
     <dd>${client}</dd>
     <dt>Redirect</dt>
     <dd>${redirect}</dd>
-    <dt>Scopes</dt>
+    <dt>Scope</dt>
     <dd>${scopes}</dd>
+    <dt>GitHub scope</dt>
+    <dd>${githubScope}</dd>
   </dl>
   <form method="post" action="/oauth/consent">
     <input type="hidden" name="state" value="${state}">

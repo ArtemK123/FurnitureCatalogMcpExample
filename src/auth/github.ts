@@ -1,4 +1,5 @@
 export const GITHUB_CALLBACK_PATH = "/oauth/github/callback";
+export const GITHUB_LOGIN_SCOPE = "read:user";
 
 export function githubCallbackUrl(publicBaseUrl: string): string {
   return `${publicBaseUrl}${GITHUB_CALLBACK_PATH}`;

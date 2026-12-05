@@ -10,7 +10,7 @@ if ((process.env.GITHUB_CLIENT_ID?.trim() || process.env.GITHUB_CLIENT_SECRET?.t
   console.error("GitHub login needs both GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET. Project tools stay off.");
 }
 if (!config.databaseUrl) {
-  console.log("DATABASE_URL is unset. Project lines and refresh tokens live in this process only.");
+  console.log("DATABASE_URL is unset. Project lines, refresh tokens, and dynamic clients live in this process only.");
 }
 
 const database = await openDatabase(config.databaseUrl);
@@ -18,7 +18,10 @@ const app = createApp({
   config,
   catalog: new HavenCatalog(config.catalogUrl),
   projects: createProjectStore(database.projects),
-  auth: createAuthService(config, { refreshTokens: database.refreshTokens }),
+  auth: createAuthService(config, {
+    refreshTokens: database.refreshTokens,
+    clients: database.oauthClients,
+  }),
 });
 
 const server = app.listen(config.port, config.host, () => {
