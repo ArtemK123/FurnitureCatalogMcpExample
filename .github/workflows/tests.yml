@@ -2,9 +2,13 @@ name: tests
 
 on:
   pull_request:
+  push:
+    branches:
+      - main
 
 jobs:
   title:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

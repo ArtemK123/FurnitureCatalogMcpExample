@@ -7,7 +7,7 @@ import { createFurnitureServer } from "./mcp/server.js";
 const config = loadConfig();
 const server = createFurnitureServer({
   catalog: new HavenCatalog(config.catalogUrl),
-  projects: createProjectStore(),
+  projects: createProjectStore(config.projectStorePath),
   config,
 });
 

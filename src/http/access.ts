@@ -7,7 +7,7 @@ export type AccessDecision =
   | { ok: false; error: string; description: string };
 
 export function wwwAuthenticate(publicBaseUrl: string): string {
-  return `Bearer realm="furniture-catalog", resource_metadata="${publicBaseUrl}/.well-known/oauth-protected-resource"`;
+  return `Bearer realm="furniture-catalog", scope="projects", resource_metadata="${publicBaseUrl}/.well-known/oauth-protected-resource"`;
 }
 
 export async function decideMcpAccess(input: {

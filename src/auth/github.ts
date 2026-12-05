@@ -4,7 +4,7 @@ export function githubCallbackUrl(publicBaseUrl: string): string {
   return `${publicBaseUrl}${GITHUB_CALLBACK_PATH}`;
 }
 
-// The GitHub access token never leaves this function. I only keep the numeric user id.
+// The GitHub access token never leaves this function. I keep the numeric user id and the login.
 export async function exchangeGithubCode(input: {
   tokenUrl: string;
   userUrl: string;
@@ -12,7 +12,7 @@ export async function exchangeGithubCode(input: {
   clientSecret: string;
   code: string;
   redirectUri: string;
-}): Promise<{ userId: string }> {
+}): Promise<{ userId: string; login: string }> {
   let tokenResponse: Response;
   try {
     tokenResponse = await fetch(input.tokenUrl, {
@@ -59,11 +59,14 @@ export async function exchangeGithubCode(input: {
       signal: AbortSignal.timeout(10_000),
     });
     if (!userResponse.ok) throw new Error("GitHub user lookup failed");
-    const user = (await userResponse.json()) as { id?: unknown };
+    const user = (await userResponse.json()) as { id?: unknown; login?: unknown };
     if (typeof user.id !== "number" || !Number.isSafeInteger(user.id) || user.id <= 0) {
       throw new Error("GitHub user lookup failed");
     }
-    return { userId: String(user.id) };
+    if (typeof user.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(user.login)) {
+      throw new Error("GitHub user lookup failed");
+    }
+    return { userId: String(user.id), login: user.login };
   } catch (error) {
     if (error instanceof Error && error.message === "GitHub user lookup failed") throw error;
     throw new Error("GitHub user lookup failed", { cause: error });

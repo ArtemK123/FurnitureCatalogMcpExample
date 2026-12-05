@@ -26,8 +26,14 @@ export type CatalogProduct = {
   variants: CatalogVariant[];
 };
 
+export type CatalogSearchPage = {
+  products: CatalogProduct[];
+  hasNextPage: boolean;
+  endCursor: string | null;
+};
+
 export interface Catalog {
-  search(keyword?: string): Promise<CatalogProduct[]>;
+  search(keyword?: string, after?: string): Promise<CatalogSearchPage>;
   getById(id: string): Promise<CatalogProduct | null>;
   getByHandle(handle: string): Promise<CatalogProduct | null>;
 }

@@ -4,18 +4,18 @@ A small playground for a remote MCP server in front of a furniture catalog. I ha
 
 The data is Shopify's Haven & Hearth mock catalog, fetched live, not a scrape of a retailer. Prices are the mock catalog's USD amounts.
 
-Search does not need a login. The project list does, and it is wiped when the process restarts.
+Search does not need a login. The project list does. Lines are stored in a file, so a process restart keeps them. `GET /health` returns `signInConfigured`, which is the login flag, and `revision`, the git SHA the process was started with.
 
 ## Tools
 
 | Tool | Login | What it does |
 | --- | --- | --- |
-| `find_furniture` | no | Brief and/or keyword, category, max USD price, available only. Short list with price, one image, and a one-line reason. |
+| `find_furniture` | no | Brief and/or keyword, category, max USD price, available only. Reads Shopify pages, then filters here. Says when more matches were withheld. |
 | `get_furniture` | no | One piece by id or handle: description, USD price, image, availability, variant options. |
-| `project_add` | yes | Snapshot one piece onto your list. |
-| `project_remove` | yes | Take one piece off. |
-| `project_list` | yes | Show the list. |
-| `project_total` | yes | Sum the USD amounts. |
+| `project_add` | yes | Add a piece, with an optional variant and quantity. The same line again increases the quantity. The unit price is snapshotted. |
+| `project_remove` | yes | Take one line off. Pass the variant when more than one finish is listed. |
+| `project_list` | yes | Show the lines and the GitHub account. |
+| `project_total` | yes | Sum unit price times quantity. |
 
 The contract, including error cases, is [docs/spec.md](docs/spec.md). The shape of the process is [docs/architecture.md](docs/architecture.md).
 
@@ -28,7 +28,7 @@ npm install
 npm run dev
 ```
 
-Then `GET http://127.0.0.1:3000/health` should say `ok: true`. MCP is `POST http://127.0.0.1:3000/mcp`.
+Then `GET http://127.0.0.1:3000/health` should say `ok: true`, plus `signInConfigured` and `revision`. MCP is `POST http://127.0.0.1:3000/mcp`.
 
 ```bash
 npm run typecheck
@@ -75,12 +75,14 @@ Copy `.env.example` and fill in what you need. Empty means the default.
 | `GITHUB_CLIENT_SECRET` | empty | From that same app. Leave both empty and search still works. |
 | `GITHUB_AUTHORIZE_URL` | GitHub's authorize URL | Login redirect. |
 | `GITHUB_TOKEN_URL` | GitHub's access-token URL | Code exchange. Tests point this at a stub. |
-| `GITHUB_USER_URL` | `https://api.github.com/user` | Where I read the numeric user id. |
-| `JWT_SECRET` | random, per process | HMAC key for our JWT. Unset means tokens die on restart, which matches the project list. |
+| `GITHUB_USER_URL` | `https://api.github.com/user` | Where I read the numeric user id and the login. |
+| `JWT_SECRET` | random, per process | HMAC key for our JWT. Set it, or let the host read it from SSM, so tokens keep verifying after a restart. |
 | `JWT_TTL_SECONDS` | `900` | About 15 minutes. |
 | `OAUTH_PUBLIC_CLIENT_ID` | empty | A public client id for a caller that cannot register. |
 | `OAUTH_PUBLIC_CLIENT_REDIRECT_URIS` | empty | Comma-separated exact redirect URLs. Empty allows https, loopback http, and `cursor:` / `vscode:` for that one id. |
 | `ALLOWED_HOSTS` | empty | Extra `Host` names, comma-separated. `localhost`, `127.0.0.1`, and the `PUBLIC_BASE_URL` host are always allowed. |
+| `GIT_SHA` | `unknown` | Reported as `revision` on `GET /health`. The image build and the deploy script set it to the commit they built. |
+| `PROJECT_STORE_PATH` | `data/projects.json` | File for project lines, keyed by the GitHub user id. |
 
 Do not commit a filled-in `.env`.
 
@@ -98,7 +100,7 @@ In MCP settings, add a remote server:
 }
 ```
 
-The hosted stage and prod URLs are in the environments table below. Search and product detail work with no token. A project tool, when GitHub login is configured, answers `401` with `WWW-Authenticate` pointing at the protected-resource metadata. That is the signal a remote MCP host uses to start OAuth. If a host only looks for that `401` on the very first connection, it will stay anonymous and search will still work. The discovery URLs are on the same origin either way.
+The hosted stage and prod URLs are in the environments table below. Search and product detail work with no token. A project tool, when GitHub login is configured, answers `401` with `WWW-Authenticate` pointing at the protected-resource metadata and `scope="projects"`. That scope is the step-up signal. One login is enough for the next project call that sends the bearer token, and the result includes the GitHub id. If a host only looks for a `401` on the very first connection, it will stay anonymous and search will still work. The discovery URLs are on the same origin either way.
 
 Send `Accept: application/json, text/event-stream` if you are calling `/mcp` yourself.
 
@@ -111,7 +113,7 @@ This process is both the MCP server and a small OAuth 2.1 authorization server. 
 3. It opens `/oauth/authorize` with a PKCE S256 challenge.
 4. I send the browser to GitHub and ask for `read:user`.
 5. GitHub returns to `/oauth/github/callback`.
-6. I trade GitHub's code for a user id, forget GitHub's access token, and redirect back with a code of my own.
+6. I trade GitHub's code for a numeric user id and a login, forget GitHub's access token, and redirect back with a code of my own.
 7. The caller posts that code and the PKCE verifier to `/oauth/token`.
 8. I return a JWT that lasts about 15 minutes, and a refresh token that lives until this process exits.
 9. Project tools want `Authorization: Bearer <jwt>`.
@@ -124,11 +126,19 @@ https://<that-host>/oauth/github/callback
 
 I don't put a client secret in the repo. Put the id and secret in the environment. If they are missing, project tools explain that sign-in is not configured, and search still works.
 
-Projects are keyed by that GitHub user id. They reset when the process restarts.
+Projects are keyed by that GitHub user id. The file at `PROJECT_STORE_PATH` keeps them across a process restart. Refresh tokens still live in memory.
 
 ## Environments
 
-Stage and prod are the two running environments. Stage deploys when changes land on `main`. Prod deploys only from the manual workflow. Each origin is the instance public IP on sslip.io, with a Let's Encrypt certificate. HTTP redirects to HTTPS.
+Stage and prod are the two running environments. Stage apply runs after the test workflow succeeds on `main`. Prod runs the tests and then applies, and only from the manual workflow. Each environment has an Elastic IP. Caddy serves `https://<that-address-with-dashes>.sslip.io` and redirects HTTP to HTTPS. A later deploy keeps that address.
+
+`GET /health` on that origin is the login flag for the host you are actually talking to. `signInConfigured` is true only when both GitHub client parameters are present. `revision` is the git SHA the container was built from. The repository does not contain the secret values. Put them in SSM, one set per environment:
+
+- `/furniture-catalog-mcp/stage/github-client-id` and `/furniture-catalog-mcp/prod/github-client-id`
+- `/furniture-catalog-mcp/<stage|prod>/github-client-secret`
+- `/furniture-catalog-mcp/<stage|prod>/jwt-secret`
+
+User-data and the deploy script read those parameters. If the GitHub pair is missing, `signInConfigured` is false and project tools say sign-in is not configured. Search still works. The names in the table are the hosts in use today. The first apply that attaches the Elastic IP keeps that address from then on, and `terraform output https_origin` is the stable name.
 
 | Environment | Origin | MCP |
 | --- | --- | --- |
@@ -139,7 +149,7 @@ Stage and prod are the two running environments. Stage deploys when changes land
 
 One stack under [infra/terraform](infra/terraform), selected by `environment` (`stage` or `prod`). Each one is a `t4g.small` in the default VPC. User-data installs Docker and Caddy, builds the public image, and serves HTTPS. Names and state do not collide: `furniture-catalog-mcp-stage` and `furniture-catalog-mcp-prod`, with state keys `stage/terraform.tfstate` and `prod/terraform.tfstate`.
 
-`.github/workflows/deploy-stage.yml` applies stage on every push to `main`, and can also be started by hand. `.github/workflows/deploy-prod.yml` applies prod only from `workflow_dispatch`. Both assume `furniture-catalog-mcp-gha` through GitHub OIDC.
+`.github/workflows/tests.yml` runs on pull requests and on pushes to `main`. `.github/workflows/deploy-stage.yml` applies stage after that test workflow succeeds on `main`, and can also be started by hand after its own tests. `.github/workflows/deploy-prod.yml` applies prod only from `workflow_dispatch`, and only after its tests pass. Both assume `furniture-catalog-mcp-gha` through GitHub OIDC. Apply updates the instance and the Elastic IP. It does not by itself rebuild the container. The same job then runs `infra/terraform/ci-deploy.sh`, which checks out the tested commit on the instance and rebuilds it. `/health` `revision` should match that commit.
 
 Use an IAM user, not the account root. With the `catalog-desk` profile:
 
@@ -154,6 +164,6 @@ The state bucket, the GitHub OIDC provider, and `furniture-catalog-mcp-gha` are 
 
 Port 22 stays closed unless you set `allowed_ssh_cidr`. `key_name` is optional. State files, `*.tfvars`, and `*.pem` are gitignored.
 
-After apply, user-data builds this repo's image and starts `node dist/index.js`. Caddy terminates TLS for the sslip.io origin above and redirects HTTP to HTTPS. `PUBLIC_BASE_URL` is that HTTPS origin. GitHub client id and secret stay unset, so search works and project tools say sign-in is not configured. A user-data change replaces the instance and the sslip.io name changes with the new public IP.
+On first boot, user-data waits until the public address is the Elastic IP, builds this repo's image, and starts `node dist/index.js`. Caddy terminates TLS for that sslip.io origin and redirects HTTP to HTTPS. `PUBLIC_BASE_URL` is that HTTPS origin. The container receives GitHub client id, client secret, and `JWT_SECRET` only when the SSM parameters above are set. A change under `src/` is shipped by the deploy script, which rebuilds the container on the existing instance. The Elastic IP and the project volume stay. `user_data_replace_on_change` is false, so editing user-data does not replace the instance by itself. The project lines live on the attached volume at `/var/lib/furniture-catalog/projects.json`.
 
 More detail is in [docs/architecture.md](docs/architecture.md).

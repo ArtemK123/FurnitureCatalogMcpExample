@@ -41,7 +41,11 @@ export function createApp(deps: AppDeps): Express {
   });
 
   app.get("/health", (_req, res) => {
-    res.json({ ok: true, signInConfigured: deps.config.signInConfigured });
+    res.json({
+      ok: true,
+      signInConfigured: deps.config.signInConfigured,
+      revision: deps.config.revision,
+    });
   });
   app.get("/", (_req, res) => {
     res

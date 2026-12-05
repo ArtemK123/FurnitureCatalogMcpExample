@@ -12,11 +12,24 @@ import {
   projectRemove,
   projectTotal,
   toolFailureMessage,
+  type ProjectActor,
   type ToolDeps,
 } from "./furniture.js";
 
 const idField = z.string().min(1).optional().describe("Shopify product id, such as gid://shopify/Product/1");
 const handleField = z.string().min(1).optional().describe("Product handle from the catalog");
+const variantField = z
+  .string()
+  .min(1)
+  .optional()
+  .describe("Variant id from get_furniture, for example a wood finish");
+const quantityField = z
+  .number()
+  .int()
+  .min(1)
+  .max(99)
+  .optional()
+  .describe("How many to add, from 1 to 99. Default 1. The same line again increases the quantity");
 
 export function createFurnitureServer(deps: {
   catalog: Catalog;
@@ -35,7 +48,7 @@ export function createFurnitureServer(deps: {
     {
       title: "Find furniture",
       description:
-        "Search the furniture catalog with a short brief and/or filters: keyword, category, max price in USD, and available only. Category, max price, and availability are applied here on the search hits. Returns a short list with price, one image, and a one-line reason.",
+        "Search the furniture catalog with a short brief and/or filters: keyword, category, max price in USD, and available only. Category, max price, and availability are applied here after each Shopify page is read. Returns up to the limit, how many matches were read, and whether more matches were withheld.",
       inputSchema: {
         brief: z.string().optional().describe("Plain-language note, for example oak chair under 400"),
         keyword: z.string().optional().describe("Words to look for in the title, tags, and description"),
@@ -48,7 +61,7 @@ export function createFurnitureServer(deps: {
     },
     async (args) => {
       try {
-        return jsonResult({ items: await findFurniture(deps.catalog, args) });
+        return jsonResult(await findFurniture(deps.catalog, args));
       } catch (error) {
         return caught(error);
       }
@@ -78,13 +91,13 @@ export function createFurnitureServer(deps: {
     {
       title: "Add to project",
       description:
-        "Add one catalog piece to the signed-in user's project list. One line per product. The USD price is snapshotted. Requires this server's bearer token.",
-      inputSchema: { id: idField, handle: handleField },
+        "Add a catalog piece to the signed-in user's project list. Pass a product id or handle, an optional variant id, and an optional quantity from 1 to 99. One line per product and variant. Adding that line again increases the quantity. The USD unit price is snapshotted on the first add. Requires this server's bearer token. The result names the GitHub user id.",
+      inputSchema: { id: idField, handle: handleField, variantId: variantField, quantity: quantityField },
       annotations: { readOnlyHint: false, openWorldHint: true },
     },
     async (args, extra) => {
       try {
-        return jsonResult(await projectAdd(tools, userId(extra), args));
+        return jsonResult(await projectAdd(tools, account(extra), args));
       } catch (error) {
         return caught(error);
       }
@@ -95,13 +108,14 @@ export function createFurnitureServer(deps: {
     "project_remove",
     {
       title: "Remove from project",
-      description: "Remove one piece from the signed-in user's project list by id or handle.",
-      inputSchema: { id: idField, handle: handleField },
+      description:
+        "Remove one line from the signed-in user's project list by product id or handle. Pass variantId when more than one finish of that piece is on the list.",
+      inputSchema: { id: idField, handle: handleField, variantId: variantField },
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     async (args, extra) => {
       try {
-        return jsonResult(await projectRemove(tools, userId(extra), args));
+        return jsonResult(await projectRemove(tools, account(extra), args));
       } catch (error) {
         return caught(error);
       }
@@ -112,13 +126,14 @@ export function createFurnitureServer(deps: {
     "project_list",
     {
       title: "List project",
-      description: "List the signed-in user's project pieces. The list lives in memory and clears when this process restarts.",
+      description:
+        "List the signed-in user's project lines, including variant, quantity, and the GitHub user id. Lines are stored on disk and stay across a process restart.",
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },
     async (_args, extra) => {
       try {
-        return jsonResult(projectList(tools, userId(extra)));
+        return jsonResult(projectList(tools, account(extra)));
       } catch (error) {
         return caught(error);
       }
@@ -129,13 +144,14 @@ export function createFurnitureServer(deps: {
     "project_total",
     {
       title: "Project total",
-      description: "Sum the USD price amounts on the signed-in user's project list.",
+      description:
+        "Sum snapshotted USD unit prices times quantities for the signed-in user. Includes the GitHub user id.",
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },
     async (_args, extra) => {
       try {
-        return jsonResult(projectTotal(tools, userId(extra)));
+        return jsonResult(projectTotal(tools, account(extra)));
       } catch (error) {
         return caught(error);
       }
@@ -145,9 +161,11 @@ export function createFurnitureServer(deps: {
   return server;
 }
 
-function userId(extra: { authInfo?: AuthInfo }): string | null {
-  const value = extra.authInfo?.extra?.userId;
-  return typeof value === "string" ? value : null;
+function account(extra: { authInfo?: AuthInfo }): ProjectActor | null {
+  const userId = extra.authInfo?.extra?.userId;
+  if (typeof userId !== "string" || !userId) return null;
+  const login = extra.authInfo?.extra?.login;
+  return { userId, login: typeof login === "string" && login ? login : null };
 }
 
 function jsonResult(value: unknown) {

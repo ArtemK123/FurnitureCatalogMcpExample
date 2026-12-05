@@ -57,7 +57,7 @@ export function mountOAuth(app: Express, config: AppConfig, auth: AuthService): 
         code: query.code,
         redirectUri: githubCallbackUrl(config.publicBaseUrl),
       });
-      sendStart(res, auth.finishLogin(query.state, user.userId));
+      sendStart(res, auth.finishLogin(query.state, user));
     } catch {
       console.error("GitHub login could not be finished.");
       sendStart(res, auth.failLogin(query.state));

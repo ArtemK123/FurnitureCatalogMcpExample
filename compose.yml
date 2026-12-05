@@ -1,6 +1,7 @@
 # Same command the image runs: node dist/index.js.
 # The automated e2e test starts that entrypoint on the host.
 # This file is the container way to run it.
+# The project file lives on the furniture-projects volume, so a container restart keeps the lists.
 services:
   mcp:
     build: .
@@ -11,3 +12,10 @@ services:
       PORT: "3000"
       HOST: "0.0.0.0"
       PUBLIC_BASE_URL: "http://127.0.0.1:3000"
+      GIT_SHA: local
+      PROJECT_STORE_PATH: /app/data/projects.json
+    volumes:
+      - furniture-projects:/app/data
+
+volumes:
+  furniture-projects:

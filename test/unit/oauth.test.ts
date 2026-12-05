@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import { loadConfig } from "../../src/config.js";
-import { GITHUB_CALLBACK_PATH } from "../../src/auth/github.js";
+import { exchangeGithubCode, GITHUB_CALLBACK_PATH } from "../../src/auth/github.js";
+import { SignJWT } from "jose";
 import { authorizationServerMetadata, protectedResourceMetadata } from "../../src/auth/metadata.js";
 import { createAuthService } from "../../src/auth/service.js";
 
@@ -16,6 +17,10 @@ describe("oauth service", () => {
     assert.equal(defaults.githubAuthorizeUrl, "https://github.com/login/oauth/authorize");
     assert.equal(defaults.githubUserUrl, "https://api.github.com/user");
     assert.equal(defaults.signInConfigured, false);
+    assert.equal(defaults.revision, "unknown");
+
+    const stamped = loadConfig({ GIT_SHA: "abc123", JWT_SECRET: "unit-test-jwt-secret" });
+    assert.equal(stamped.revision, "abc123");
 
     const stubbed = loadConfig({
       GITHUB_CLIENT_ID: "github-id-example",
@@ -108,7 +113,10 @@ describe("oauth service", () => {
     assert.equal(github.searchParams.get("scope"), "read:user");
     assert.match(github.searchParams.get("redirect_uri") ?? "", new RegExp(`${GITHUB_CALLBACK_PATH}$`));
 
-    const finished = auth.finishLogin(github.searchParams.get("state") ?? "", "4242");
+    const finished = auth.finishLogin(github.searchParams.get("state") ?? "", {
+      userId: "4242",
+      login: "playground",
+    });
     assert.equal(finished.type, "redirect");
     if (finished.type !== "redirect") return;
     const back = new URL(finished.location);
@@ -136,7 +144,10 @@ describe("oauth service", () => {
       state: "client-state-2",
     });
     if (again.type !== "redirect") throw new Error("expected a redirect");
-    const second = auth.finishLogin(new URL(again.location).searchParams.get("state") ?? "", "4242");
+    const second = auth.finishLogin(new URL(again.location).searchParams.get("state") ?? "", {
+      userId: "4242",
+      login: "playground",
+    });
     if (second.type !== "redirect") throw new Error("expected a code");
     const goodCode = new URL(second.location).searchParams.get("code");
     const token = await auth.exchangeToken({
@@ -156,12 +167,15 @@ describe("oauth service", () => {
       exp?: number;
       iat?: number;
       sub?: string;
+      login?: string;
     };
     assert.equal(payload.sub, "4242");
+    assert.equal(payload.login, "playground");
     assert.ok(payload.exp != null && payload.iat != null);
     assert.ok(payload.exp - payload.iat >= 14 * 60 && payload.exp - payload.iat <= 16 * 60);
     const verified = await auth.verifyAccessToken(accessToken);
     assert.equal(verified?.extra?.userId, "4242");
+    assert.equal(verified?.extra?.login, "playground");
 
     const refreshToken = token.body.refresh_token;
     assert.equal(typeof refreshToken, "string");
@@ -173,6 +187,52 @@ describe("oauth service", () => {
     assert.equal(refreshed.status, 200);
     assert.equal(typeof refreshed.body.access_token, "string");
     assert.notEqual(refreshed.body.access_token, accessToken);
+    const refreshedToken = refreshed.body.access_token;
+    if (typeof refreshedToken !== "string") return;
+    const refreshedClaims = await auth.verifyAccessToken(refreshedToken);
+    assert.equal(refreshedClaims?.extra?.login, "playground");
+
+    const legacy = await new SignJWT({ client_id: "cursor-public", scope: "projects" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(BASE)
+      .setAudience(`${BASE}/mcp`)
+      .setSubject("4242")
+      .setIssuedAt()
+      .setExpirationTime("15m")
+      .sign(new TextEncoder().encode("unit-test-jwt-secret"));
+    const legacyClaims = await auth.verifyAccessToken(legacy);
+    assert.equal(legacyClaims?.extra?.userId, "4242");
+    assert.equal(legacyClaims?.extra?.login, undefined);
+  });
+
+  it("SPEC-20 keeps the GitHub login and drops the access token", async () => {
+    const original = globalThis.fetch;
+    const secret = "gh-token-do-not-keep";
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      if (href.endsWith("/access_token")) {
+        return Response.json({ access_token: secret, token_type: "bearer" });
+      }
+      const headers = new Headers(init?.headers);
+      if (headers.get("authorization") !== `Bearer ${secret}`) {
+        return new Response("nope", { status: 401 });
+      }
+      return Response.json({ id: 4242, login: "playground" });
+    };
+    try {
+      const user = await exchangeGithubCode({
+        tokenUrl: "http://github.test/access_token",
+        userUrl: "http://github.test/user",
+        clientId: "client",
+        clientSecret: "secret",
+        code: "code",
+        redirectUri: "http://127.0.0.1/callback",
+      });
+      assert.deepEqual(user, { userId: "4242", login: "playground" });
+      assert.equal(JSON.stringify(user).includes(secret), false);
+    } finally {
+      globalThis.fetch = original;
+    }
   });
 });
 
