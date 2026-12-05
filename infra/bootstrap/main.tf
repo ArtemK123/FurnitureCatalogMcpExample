@@ -154,6 +154,9 @@ resource "aws_iam_role_policy" "deploy" {
           "ec2:StopInstances",
           "ec2:ModifyInstanceAttribute",
           "ec2:ModifyInstanceMetadataOptions",
+          "ec2:AssociateIamInstanceProfile",
+          "ec2:ReplaceIamInstanceProfileAssociation",
+          "ec2:DisassociateIamInstanceProfile",
         ]
         Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*"
         Condition = {
@@ -214,6 +217,25 @@ resource "aws_iam_role_policy" "deploy" {
         }
       },
       {
+        # A later tag, such as the elastic IP recorded on the instance, is added
+        # after the Project tag already exists. CreateTags then sends only the new key.
+        Sid    = "TagExistingProjectResources"
+        Effect = "Allow"
+        Action = ["ec2:CreateTags"]
+        Resource = [
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:security-group/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:elastic-ip/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:network-interface/*",
+        ]
+        Condition = {
+          StringEquals = {
+            "aws:ResourceTag/Project" = "furniture-catalog-mcp"
+          }
+        }
+      },
+      {
         Sid    = "UntagProjectResources"
         Effect = "Allow"
         Action = ["ec2:DeleteTags"]
@@ -252,6 +274,7 @@ resource "aws_iam_role_policy" "deploy" {
         Resource = [
           "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:elastic-ip/*",
           "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:network-interface/*",
         ]
         Condition = {
           StringEquals = {
