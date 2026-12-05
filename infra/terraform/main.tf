@@ -96,6 +96,10 @@ resource "aws_eip" "mcp" {
     Environment = var.environment
     Project     = local.project
   }
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_iam_role" "mcp" {
