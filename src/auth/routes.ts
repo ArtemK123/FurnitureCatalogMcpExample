@@ -2,7 +2,7 @@ import type { Express, Request } from "express";
 import type { AppConfig } from "../config.js";
 import { authorizationServerMetadata, protectedResourceMetadata } from "./metadata.js";
 import { exchangeGithubCode, githubCallbackUrl } from "./github.js";
-import type { AuthService } from "./service.js";
+import type { AuthService, StartResult } from "./service.js";
 
 export function mountOAuth(app: Express, config: AppConfig, auth: AuthService): void {
   app.get("/.well-known/oauth-protected-resource", (_req, res) => {
@@ -21,12 +21,14 @@ export function mountOAuth(app: Express, config: AppConfig, auth: AuthService): 
   });
 
   app.get("/oauth/authorize", (req, res) => {
-    const result = auth.startAuthorize(queryStrings(req));
-    if (result.type === "redirect") {
-      res.redirect(result.location);
-      return;
-    }
-    res.status(result.status).json(result.body);
+    sendStart(res, auth.startAuthorize(queryStrings(req)));
+  });
+
+  app.post("/oauth/consent", (req, res) => {
+    const state = typeof req.body?.state === "string" ? req.body.state : "";
+    const decision = typeof req.body?.decision === "string" ? req.body.decision : "";
+    const result = decision === "allow" ? auth.confirmConsent(state) : auth.denyConsent(state);
+    sendStart(res, result);
   });
 
   app.get("/oauth/github/callback", async (req, res) => {
@@ -73,11 +75,20 @@ export function mountOAuth(app: Express, config: AppConfig, auth: AuthService): 
 }
 
 function sendStart(
-  res: { redirect: (url: string) => void; status: (code: number) => { json: (body: unknown) => void } },
-  result: ReturnType<AuthService["finishLogin"]>,
+  res: {
+    redirect: (url: string) => void;
+    status: (code: number) => { json: (body: unknown) => void; type: (mime: string) => { send: (body: string) => void } };
+    setHeader: (name: string, value: string) => void;
+  },
+  result: StartResult,
 ): void {
   if (result.type === "redirect") {
     res.redirect(result.location);
+    return;
+  }
+  if (result.type === "html") {
+    res.setHeader("cache-control", "no-store");
+    res.status(result.status).type("html").send(result.body);
     return;
   }
   res.status(result.status).json(result.body);

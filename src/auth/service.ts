@@ -1,13 +1,16 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
+import { createMemoryDatabase } from "../db/memory.js";
 import { mcpResource, type AppConfig } from "../config.js";
+import { consentPage } from "./consent.js";
 import { githubCallbackUrl } from "./github.js";
 import { readAccessToken, signAccessToken } from "./jwt.js";
 import { isS256Challenge, verifyPkce } from "./pkce.js";
+import type { RefreshRepository } from "./refresh-store.js";
+import { ACCOUNT_TTL_MS } from "./ttl.js";
 
 const CODE_TTL_MS = 60_000;
 const LOGIN_TTL_MS = 10 * 60_000;
-const REFRESH_TTL_MS = 7 * 24 * 60 * 60_000;
 
 type ClientRecord = {
   clientId: string;
@@ -15,6 +18,7 @@ type ClientRecord = {
   redirectUris: string[];
   flexibleRedirects: boolean;
   createdAt: number;
+  expiresAt: number | null;
 };
 
 type LoginTxn = {
@@ -36,21 +40,16 @@ type AuthCode = {
   expiresAt: number;
 };
 
-type RefreshToken = {
-  clientId: string;
-  userId: string;
-  login: string;
-  resource: string;
-  expiresAt: number;
-};
-
 export type JsonResult = { type: "json"; status: number; body: Record<string, unknown> };
 export type RedirectResult = { type: "redirect"; location: string };
-export type StartResult = JsonResult | RedirectResult;
+export type HtmlResult = { type: "html"; status: number; body: string };
+export type StartResult = JsonResult | RedirectResult | HtmlResult;
 
 export type AuthService = {
   register(body: unknown): JsonResult;
   startAuthorize(query: Record<string, string | undefined>): StartResult;
+  confirmConsent(state: string): StartResult;
+  denyConsent(state: string): StartResult;
   finishLogin(state: string, user: { userId: string; login: string }): StartResult;
   denyLogin(state: string): StartResult;
   failLogin(state: string): StartResult;
@@ -58,30 +57,57 @@ export type AuthService = {
   verifyAccessToken(token: string): Promise<AuthInfo | null>;
 };
 
-export function createAuthService(config: AppConfig): AuthService {
+export type AuthOptions = {
+  refreshTokens?: RefreshRepository;
+  now?: () => number;
+};
+
+export function createAuthService(config: AppConfig, options: AuthOptions = {}): AuthService {
+  const refreshTokens = options.refreshTokens ?? createMemoryDatabase().refreshTokens;
+  const now = options.now ?? Date.now;
   const registrations = new Map<string, ClientRecord>();
   const logins = new Map<string, LoginTxn>();
   const codes = new Map<string, AuthCode>();
-  const refreshes = new Map<string, RefreshToken>();
 
   if (config.publicClientId) {
     registrations.set(config.publicClientId, {
       clientId: config.publicClientId,
       redirectUris: config.publicClientRedirectUris,
       flexibleRedirects: config.publicClientRedirectUris.length === 0,
-      createdAt: Math.floor(Date.now() / 1000),
+      createdAt: Math.floor(now() / 1000),
+      expiresAt: null,
     });
   }
 
-  function sweep(now = Date.now()): void {
-    for (const [key, txn] of logins) if (txn.expiresAt <= now) logins.delete(key);
-    for (const [key, code] of codes) if (code.expiresAt <= now) codes.delete(key);
-    for (const [key, refresh] of refreshes) if (refresh.expiresAt <= now) refreshes.delete(key);
+  function sweep(): void {
+    const at = now();
+    for (const [key, client] of registrations) {
+      if (client.expiresAt != null && client.expiresAt <= at) registrations.delete(key);
+    }
+    for (const [key, txn] of logins) if (txn.expiresAt <= at) logins.delete(key);
+    for (const [key, code] of codes) if (code.expiresAt <= at) codes.delete(key);
+  }
+
+  function clientById(clientId: string): ClientRecord | undefined {
+    const client = registrations.get(clientId);
+    if (!client) return undefined;
+    if (client.expiresAt != null && client.expiresAt <= now()) {
+      registrations.delete(clientId);
+      return undefined;
+    }
+    return client;
   }
 
   function redirectAllowed(client: ClientRecord, redirectUri: string): boolean {
     if (client.redirectUris.length > 0) return client.redirectUris.includes(redirectUri);
     return client.flexibleRedirects && safeRedirect(redirectUri);
+  }
+
+  function fail(redirectUri: string, state: string | undefined, error: string, description: string): RedirectResult {
+    return {
+      type: "redirect",
+      location: errorRedirect(redirectUri, state, error, description, config.publicBaseUrl),
+    };
   }
 
   return {
@@ -111,13 +137,14 @@ export function createAuthService(config: AppConfig): AuthService {
       }
       const clientName = typeof body.client_name === "string" ? body.client_name.slice(0, 120) : undefined;
       const clientId = `pub_${randomBytes(16).toString("base64url")}`;
-      const createdAt = Math.floor(Date.now() / 1000);
+      const createdAt = Math.floor(now() / 1000);
       registrations.set(clientId, {
         clientId,
         ...(clientName ? { clientName } : {}),
         redirectUris,
         flexibleRedirects: false,
         createdAt,
+        expiresAt: now() + ACCOUNT_TTL_MS,
       });
       return {
         type: "json",
@@ -141,27 +168,23 @@ export function createAuthService(config: AppConfig): AuthService {
       if (!clientId || !redirectUri) {
         return json(400, "invalid_request", "client_id and redirect_uri are required.");
       }
-      const client = registrations.get(clientId);
+      const client = clientById(clientId);
       if (!client) return json(400, "invalid_client", "Unknown client_id.");
       if (!redirectAllowed(client, redirectUri)) {
         return json(400, "invalid_request", "redirect_uri is not registered for that client_id.");
       }
-      const fail = (error: string, description: string): RedirectResult => ({
-        type: "redirect",
-        location: errorRedirect(redirectUri, query.state, error, description),
-      });
-      if (query.response_type !== "code") return fail("invalid_request", "response_type must be code.");
+      if (query.response_type !== "code") return fail(redirectUri, query.state, "invalid_request", "response_type must be code.");
       if (query.code_challenge_method !== "S256" || !isS256Challenge(query.code_challenge)) {
-        return fail("invalid_request", "PKCE S256 is required.");
+        return fail(redirectUri, query.state, "invalid_request", "PKCE S256 is required.");
       }
-      if (!query.state) return fail("invalid_request", "state is required.");
-      if (!scopeOk(query.scope)) return fail("invalid_scope", "The only scope is projects.");
+      if (!query.state) return fail(redirectUri, query.state, "invalid_request", "state is required.");
+      if (!scopeOk(query.scope)) return fail(redirectUri, query.state, "invalid_scope", "The only scope is projects.");
       const resource = mcpResource(config.publicBaseUrl);
       if (!resourceOk(query.resource, resource)) {
-        return fail("invalid_target", "resource must be this server's MCP URL.");
+        return fail(redirectUri, query.state, "invalid_target", "resource must be this server's MCP URL.");
       }
       if (!config.signInConfigured || !config.githubClientId) {
-        return fail("server_error", "Sign-in is not configured on this server.");
+        return fail(redirectUri, query.state, "server_error", "Sign-in is not configured on this server.");
       }
       const state = randomBytes(32).toString("base64url");
       logins.set(state, {
@@ -170,14 +193,41 @@ export function createAuthService(config: AppConfig): AuthService {
         codeChallenge: query.code_challenge,
         clientState: query.state,
         resource,
-        expiresAt: Date.now() + LOGIN_TTL_MS,
+        expiresAt: now() + LOGIN_TTL_MS,
       });
+      return {
+        type: "html",
+        status: 200,
+        body: consentPage({
+          clientLabel: client.clientName ? `${client.clientName} (${client.clientId})` : client.clientId,
+          redirectUri,
+          scopes: "projects",
+          state,
+        }),
+      };
+    },
+
+    confirmConsent(state) {
+      sweep();
+      const txn = logins.get(state);
+      if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
+      if (!config.signInConfigured || !config.githubClientId) {
+        return fail(txn.redirectUri, txn.clientState, "server_error", "Sign-in is not configured on this server.");
+      }
       const github = new URL(config.githubAuthorizeUrl);
       github.searchParams.set("client_id", config.githubClientId);
       github.searchParams.set("redirect_uri", githubCallbackUrl(config.publicBaseUrl));
       github.searchParams.set("scope", "read:user");
       github.searchParams.set("state", state);
       return { type: "redirect", location: github.toString() };
+    },
+
+    denyConsent(state) {
+      sweep();
+      const txn = logins.get(state);
+      if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
+      logins.delete(state);
+      return fail(txn.redirectUri, txn.clientState, "access_denied", "The catalog login was declined.");
     },
 
     finishLogin(state, user) {
@@ -193,11 +243,12 @@ export function createAuthService(config: AppConfig): AuthService {
         userId: user.userId,
         login: user.login,
         resource: txn.resource,
-        expiresAt: Date.now() + CODE_TTL_MS,
+        expiresAt: now() + CODE_TTL_MS,
       });
       const back = new URL(txn.redirectUri);
       back.searchParams.set("code", code);
       back.searchParams.set("state", txn.clientState);
+      back.searchParams.set("iss", config.publicBaseUrl);
       return { type: "redirect", location: back.toString() };
     },
 
@@ -206,10 +257,7 @@ export function createAuthService(config: AppConfig): AuthService {
       const txn = logins.get(state);
       if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
       logins.delete(state);
-      return {
-        type: "redirect",
-        location: errorRedirect(txn.redirectUri, txn.clientState, "access_denied", "GitHub login was declined."),
-      };
+      return fail(txn.redirectUri, txn.clientState, "access_denied", "GitHub login was declined.");
     },
 
     failLogin(state) {
@@ -217,16 +265,17 @@ export function createAuthService(config: AppConfig): AuthService {
       const txn = logins.get(state);
       if (!txn) return json(400, "invalid_request", "This login attempt expired. Start again.");
       logins.delete(state);
-      return {
-        type: "redirect",
-        location: errorRedirect(txn.redirectUri, txn.clientState, "server_error", "GitHub login did not finish."),
-      };
+      return fail(txn.redirectUri, txn.clientState, "server_error", "GitHub login did not finish.");
     },
 
     async exchangeToken(body) {
       sweep();
       const clientId = body.client_id;
-      if (!clientId || !registrations.has(clientId)) return json(400, "invalid_client", "Unknown client_id.");
+      if (!clientId || !clientById(clientId)) return json(400, "invalid_client", "Unknown client_id.");
+      const resource = mcpResource(config.publicBaseUrl);
+      if (!resourceOk(body.resource, resource)) {
+        return json(400, "invalid_target", "resource must be this server's MCP URL.");
+      }
       if (body.grant_type === "refresh_token") return refresh(body, clientId);
       if (body.grant_type !== "authorization_code") {
         return json(400, "unsupported_grant_type", "Use authorization_code or refresh_token.");
@@ -235,7 +284,7 @@ export function createAuthService(config: AppConfig): AuthService {
         return json(400, "invalid_request", "code, redirect_uri, and code_verifier are required.");
       }
       const pending = codes.get(body.code);
-      if (!pending || pending.expiresAt <= Date.now()) {
+      if (!pending || pending.expiresAt <= now()) {
         codes.delete(body.code);
         return json(400, "invalid_grant", "The code is unknown or already used.");
       }
@@ -275,13 +324,32 @@ export function createAuthService(config: AppConfig): AuthService {
   async function refresh(body: Record<string, string | undefined>, clientId: string): Promise<JsonResult> {
     const current = body.refresh_token;
     if (!current) return json(400, "invalid_request", "refresh_token is required.");
-    const saved = refreshes.get(current);
-    if (!saved || saved.expiresAt <= Date.now() || saved.clientId !== clientId) {
-      refreshes.delete(current ?? "");
+    const at = now();
+    const next = randomBytes(32).toString("base64url");
+    const rotated = await refreshTokens.rotate(hashToken(current), hashToken(next), clientId, at, at + ACCOUNT_TTL_MS);
+    if (rotated.status !== "ok") {
       return json(400, "invalid_grant", "The refresh token is unknown or already used.");
     }
-    refreshes.delete(current);
-    return issue(saved.clientId, saved.userId, saved.login, saved.resource);
+    const accessToken = await signAccessToken({
+      secret: config.jwtSecret,
+      issuer: config.publicBaseUrl,
+      audience: rotated.session.resource,
+      subject: rotated.session.userId,
+      clientId: rotated.session.clientId,
+      login: rotated.session.login,
+      ttlSeconds: config.jwtTtlSeconds,
+    });
+    return {
+      type: "json",
+      status: 200,
+      body: {
+        access_token: accessToken,
+        token_type: "Bearer",
+        expires_in: config.jwtTtlSeconds,
+        refresh_token: next,
+        scope: "projects",
+      },
+    };
   }
 
   async function issue(clientId: string, userId: string, login: string, resource: string): Promise<JsonResult> {
@@ -295,12 +363,13 @@ export function createAuthService(config: AppConfig): AuthService {
       ttlSeconds: config.jwtTtlSeconds,
     });
     const refreshToken = randomBytes(32).toString("base64url");
-    refreshes.set(refreshToken, {
+    await refreshTokens.save(hashToken(refreshToken), {
+      familyId: randomBytes(16).toString("base64url"),
       clientId,
       userId,
       login,
       resource,
-      expiresAt: Date.now() + REFRESH_TTL_MS,
+      expiresAt: now() + ACCOUNT_TTL_MS,
     });
     return {
       type: "json",
@@ -316,15 +385,26 @@ export function createAuthService(config: AppConfig): AuthService {
   }
 }
 
+function hashToken(token: string): string {
+  return createHash("sha256").update(token).digest("base64url");
+}
+
 function json(status: number, error: string, description: string): JsonResult {
   return { type: "json", status, body: { error, error_description: description } };
 }
 
-function errorRedirect(redirectUri: string, state: string | undefined, error: string, description: string): string {
+function errorRedirect(
+  redirectUri: string,
+  state: string | undefined,
+  error: string,
+  description: string,
+  issuer: string,
+): string {
   const url = new URL(redirectUri);
   url.searchParams.set("error", error);
   url.searchParams.set("error_description", description);
   if (state) url.searchParams.set("state", state);
+  url.searchParams.set("iss", issuer);
   return url.toString();
 }
 
@@ -334,7 +414,7 @@ function scopeOk(scope: string | undefined): boolean {
 }
 
 function resourceOk(requested: string | undefined, expected: string): boolean {
-  if (!requested) return true;
+  if (!requested) return false;
   try {
     return canonical(requested) === canonical(expected);
   } catch {

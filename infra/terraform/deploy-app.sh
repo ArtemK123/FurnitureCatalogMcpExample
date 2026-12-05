@@ -19,16 +19,17 @@ fetch_imds() {
 read_param() {
   local name="$1"
   local value
-  value="$(aws ssm get-parameter --region "${region}" --name "${name}" --with-decryption --query 'Parameter.Value' --output text 2>/dev/null || true)"
+  if ! value="$(aws ssm get-parameter --region "${region}" --name "${name}" --with-decryption --query 'Parameter.Value' --output text 2>/dev/null)"; then
+    echo "sign-in parameters absent"
+    exit 1
+  fi
   case "${value}" in
-    ""|None|placeholder|unset) printf '' ;;
-    *)
-      case "${value}" in
-        *$'\n'*) printf '' ;;
-        *) printf '%s' "${value}" ;;
-      esac
+    ""|None|placeholder|unset|*$'\n'*)
+      echo "sign-in parameters absent"
+      exit 1
       ;;
   esac
+  printf '%s' "${value}"
 }
 
 if [[ ! -f "${ORIGIN_FILE}" ]]; then
@@ -43,12 +44,7 @@ prefix="/furniture-catalog-mcp/${environment}"
 github_id="$(read_param "${prefix}/github-client-id")"
 github_secret="$(read_param "${prefix}/github-client-secret")"
 jwt_secret="$(read_param "${prefix}/jwt-secret")"
-
-if [[ -n "${github_id}" && -n "${github_secret}" ]]; then
-  echo "sign-in parameters present"
-else
-  echo "sign-in parameters absent"
-fi
+echo "sign-in parameters present"
 
 rev="$(git -C "${REPO}" rev-parse HEAD)"
 echo "revision ${rev}"
@@ -72,27 +68,65 @@ fi
 install -d -m 700 "${RUNTIME_DIR}"
 install -d -m 1777 "${DATA_DIR}"
 umask 077
+DB_FILE="${RUNTIME_DIR}/db.env"
+if [[ ! -s "${DB_FILE}" ]]; then
+  postgres_password="$(openssl rand -hex 24)"
+  printf 'POSTGRES_PASSWORD=%s\n' "${postgres_password}" > "${DB_FILE}"
+  chmod 600 "${DB_FILE}"
+else
+  postgres_password="$(sed -n 's/^POSTGRES_PASSWORD=//p' "${DB_FILE}")"
+fi
+if [[ -z "${postgres_password}" ]]; then
+  echo "postgres password file is empty"
+  exit 1
+fi
+
+docker network inspect furniture-catalog >/dev/null 2>&1 || docker network create furniture-catalog
+docker volume create furniture-catalog-pg >/dev/null
+if ! docker inspect furniture-catalog-postgres >/dev/null 2>&1; then
+  docker run -d --name furniture-catalog-postgres \
+    --network furniture-catalog \
+    --restart unless-stopped \
+    -v furniture-catalog-pg:/var/lib/postgresql/data \
+    -e POSTGRES_USER=furniture \
+    -e POSTGRES_PASSWORD="${postgres_password}" \
+    -e POSTGRES_DB=furniture \
+    postgres:16-alpine
+else
+  docker start furniture-catalog-postgres >/dev/null 2>&1 || true
+  docker network connect furniture-catalog furniture-catalog-postgres >/dev/null 2>&1 || true
+fi
+pg_ready=0
+for _ in $(seq 1 30); do
+  if docker exec furniture-catalog-postgres pg_isready -U furniture -d furniture >/dev/null 2>&1; then
+    pg_ready=1
+    break
+  fi
+  sleep 2
+done
+if [[ "${pg_ready}" -ne 1 ]]; then
+  echo "postgres did not become ready"
+  exit 1
+fi
+
 {
   printf 'PUBLIC_BASE_URL=%s\n' "${origin}"
   printf 'HOST=0.0.0.0\n'
   printf 'PORT=3000\n'
   printf 'GIT_SHA=%s\n' "${rev}"
-  printf 'PROJECT_STORE_PATH=%s\n' "${DATA_DIR}/projects.json"
-  if [[ -n "${github_id}" && -n "${github_secret}" ]]; then
-    printf 'GITHUB_CLIENT_ID=%s\n' "${github_id}"
-    printf 'GITHUB_CLIENT_SECRET=%s\n' "${github_secret}"
-  fi
-  if [[ -n "${jwt_secret}" ]]; then
-    printf 'JWT_SECRET=%s\n' "${jwt_secret}"
-  fi
+  printf 'GITHUB_CLIENT_ID=%s\n' "${github_id}"
+  printf 'GITHUB_CLIENT_SECRET=%s\n' "${github_secret}"
+  printf 'JWT_SECRET=%s\n' "${jwt_secret}"
+  printf 'DATABASE_URL=%s\n' "postgres://furniture:${postgres_password}@furniture-catalog-postgres:5432/furniture"
+  printf 'TRUST_CADDY_FORWARDED_FOR=1\n'
 } > "${ENV_FILE}"
 chmod 600 "${ENV_FILE}"
-unset github_id github_secret jwt_secret
+unset github_id github_secret jwt_secret postgres_password
 
 docker rm -f furniture-catalog-mcp >/dev/null 2>&1 || true
 docker run -d --name furniture-catalog-mcp --restart unless-stopped \
+  --network furniture-catalog \
   -p 127.0.0.1:3000:3000 \
-  -v "${DATA_DIR}:${DATA_DIR}" \
   --env-file "${ENV_FILE}" \
   furniture-catalog-mcp
 

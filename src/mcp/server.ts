@@ -15,21 +15,20 @@ import {
   type ProjectActor,
   type ToolDeps,
 } from "./furniture.js";
-
-const idField = z.string().min(1).optional().describe("Shopify product id, such as gid://shopify/Product/1");
-const handleField = z.string().min(1).optional().describe("Product handle from the catalog");
-const variantField = z
-  .string()
-  .min(1)
-  .optional()
-  .describe("Variant id from get_furniture, for example a wood finish");
-const quantityField = z
-  .number()
-  .int()
-  .min(1)
-  .max(99)
-  .optional()
-  .describe("How many to add, from 1 to 99. Default 1. The same line again increases the quantity");
+import {
+  findFurnitureOutput,
+  getFurnitureInput,
+  getFurnitureOutput,
+  handleField,
+  idField,
+  projectAddOutput,
+  projectListOutput,
+  projectRemoveInput,
+  projectRemoveOutput,
+  projectTotalOutput,
+  quantityField,
+  variantField,
+} from "./schemas.js";
 
 export function createFurnitureServer(deps: {
   catalog: Catalog;
@@ -57,6 +56,7 @@ export function createFurnitureServer(deps: {
         availableOnly: z.boolean().optional().describe("Keep only pieces that are available for sale"),
         limit: z.number().int().min(1).max(20).optional().describe("How many pieces to return, default 8"),
       },
+      outputSchema: findFurnitureOutput,
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     async (args) => {
@@ -74,7 +74,8 @@ export function createFurnitureServer(deps: {
       title: "Get furniture",
       description:
         "Fetch one piece by Shopify id or handle. Includes the description, USD price, image, availableForSale, and variant options such as wood finish.",
-      inputSchema: { id: idField, handle: handleField },
+      inputSchema: getFurnitureInput,
+      outputSchema: getFurnitureOutput,
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     async (args) => {
@@ -93,6 +94,7 @@ export function createFurnitureServer(deps: {
       description:
         "Add a catalog piece to the signed-in user's project list. Pass a product id or handle, an optional variant id, and an optional quantity from 1 to 99. One line per product and variant. Adding that line again increases the quantity. The USD unit price is snapshotted on the first add. Requires this server's bearer token. The result names the GitHub user id.",
       inputSchema: { id: idField, handle: handleField, variantId: variantField, quantity: quantityField },
+      outputSchema: projectAddOutput,
       annotations: { readOnlyHint: false, openWorldHint: true },
     },
     async (args, extra) => {
@@ -110,7 +112,8 @@ export function createFurnitureServer(deps: {
       title: "Remove from project",
       description:
         "Remove one line from the signed-in user's project list by product id or handle. Pass variantId when more than one finish of that piece is on the list.",
-      inputSchema: { id: idField, handle: handleField, variantId: variantField },
+      inputSchema: projectRemoveInput,
+      outputSchema: projectRemoveOutput,
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     async (args, extra) => {
@@ -127,13 +130,14 @@ export function createFurnitureServer(deps: {
     {
       title: "List project",
       description:
-        "List the signed-in user's project lines, including variant, quantity, and the GitHub user id. Lines are stored on disk and stay across a process restart.",
+        "List the signed-in user's project lines, including variant, quantity, and the GitHub user id. Lines stay across a process restart.",
       inputSchema: {},
+      outputSchema: projectListOutput,
       annotations: { readOnlyHint: true },
     },
     async (_args, extra) => {
       try {
-        return jsonResult(projectList(tools, account(extra)));
+        return jsonResult(await projectList(tools, account(extra)));
       } catch (error) {
         return caught(error);
       }
@@ -147,11 +151,12 @@ export function createFurnitureServer(deps: {
       description:
         "Sum snapshotted USD unit prices times quantities for the signed-in user. Includes the GitHub user id.",
       inputSchema: {},
+      outputSchema: projectTotalOutput,
       annotations: { readOnlyHint: true },
     },
     async (_args, extra) => {
       try {
-        return jsonResult(projectTotal(tools, account(extra)));
+        return jsonResult(await projectTotal(tools, account(extra)));
       } catch (error) {
         return caught(error);
       }
@@ -168,8 +173,12 @@ function account(extra: { authInfo?: AuthInfo }): ProjectActor | null {
   return { userId, login: typeof login === "string" && login ? login : null };
 }
 
-function jsonResult(value: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
+function jsonResult(value: object) {
+  const structuredContent = value as Record<string, unknown>;
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
+    structuredContent,
+  };
 }
 
 function caught(error: unknown) {

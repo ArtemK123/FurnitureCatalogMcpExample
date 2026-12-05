@@ -6,7 +6,7 @@ I wanted one Node process I could point a remote MCP host at, with a furniture c
 flowchart LR
   person[Person using a remote MCP host] --> mcp["POST /mcp"]
   mcp --> catalog["Haven and Hearth GraphQL"]
-  mcp --> projects[File-backed project list]
+  mcp --> projects[Postgres project list]
   person --> oauth[This process as OAuth 2.1]
   oauth --> github[GitHub login read:user]
 ```
@@ -29,11 +29,11 @@ The same process is the resource server and a thin authorization server.
 
 1. A caller reads RFC 9728 metadata, then RFC 8414 metadata.
 2. It registers with RFC 7591, or it uses `OAUTH_PUBLIC_CLIENT_ID` if registration is awkward (SPEC-21).
-3. It sends the browser to `/oauth/authorize` with PKCE S256.
-4. I send the browser to GitHub with `read:user` and `redirect_uri` set to `/oauth/github/callback` (SPEC-25).
+3. It sends the browser to `/oauth/authorize` with PKCE S256 and `resource` set to this server's MCP URL.
+4. I show a consent page that names the client, the redirect URL, and the `projects` scope. A confirm POST sends the browser to GitHub with `read:user` and `redirect_uri` set to `/oauth/github/callback` (SPEC-25).
 5. GitHub comes back with a code. I exchange that code at the configured token URL, read the numeric user id and the login, and drop the GitHub access token before I return (SPEC-20). The token is a local in `exchangeGithubCode` and is not stored. The JWT carries `sub` and `login`. Project tools echo both.
-6. I redirect back to the caller with my own code.
-7. `POST /oauth/token` checks the PKCE verifier and returns an HS256 JWT that lasts about 15 minutes, plus an in-memory refresh token.
+6. I redirect back to the caller with my own code and `iss`.
+7. `POST /oauth/token` checks the PKCE verifier and `resource`, then returns an HS256 JWT that lasts about 15 minutes, plus a refresh token. The refresh token's family is in Postgres when `DATABASE_URL` is set.
 
 If the GitHub client id or secret is missing, `/oauth/authorize` tells the caller that sign-in is not configured, and the project tools do the same without a 401 (SPEC-12). Search keeps working. When login is configured, a project tool with no bearer token is HTTP 401 with `scope="projects"` (SPEC-11). One bearer from that login is enough for the next project call.
 
@@ -41,11 +41,11 @@ GitHub's authorize, token, and user URLs are environment variables (SPEC-28). Pr
 
 I don't log authorization codes or tokens. Discovery responses and the token response use the public origin from `PUBLIC_BASE_URL`, so that value has to be the HTTPS origin once this is on a real host. The GitHub OAuth app is created after that URL exists. The callback is `https://<host>/oauth/github/callback`.
 
-Registrations, authorization codes, and refresh tokens live in memory. The JWT signing key does too when `JWT_SECRET` is unset. A restart drops refresh tokens. Access tokens keep working until they expire when `JWT_SECRET` is set.
+Registrations and authorization codes live in memory. A dynamic registration expires after seven days. Refresh-token families live in Postgres with the project lines, one database on the instance, and they survive a process restart. Reuse of a rotated refresh token revokes that family. `JWT_SECRET` is required. The process does not invent a signing key. Access tokens keep working until they expire. `POST /oauth/register` and `POST /mcp` are rate limited in this process.
 
 ## Projects
 
-`src/projects/store.ts` keeps one line per product id and variant id, with a quantity and a snapshotted unit price in cents. Adding the same line again increases the quantity and leaves that snapshot alone (SPEC-27). The total is the sum of unit price times quantity (SPEC-10). The map is keyed by the JWT `sub`. Two user ids do not see each other's lines (SPEC-13). When `PROJECT_STORE_PATH` is set, or at the default `data/projects.json`, the lines are written to that file and a new process reads them back (SPEC-14). An empty file starts empty.
+`src/projects/store.ts` keeps one line per product id and variant id, with a quantity and a snapshotted unit price in cents. Adding the same line again increases the quantity and leaves that snapshot alone (SPEC-27). The total is the sum of unit price times quantity (SPEC-10). The rows are keyed by the JWT `sub`. Two user ids do not see each other's lines (SPEC-13). Postgres is the store when `DATABASE_URL` is set. A write runs in one transaction (SPEC-14). A new process reads the same rows back. The unit tests use an in-memory repository and open a second store against it to check that.
 
 ## AWS shape
 
@@ -58,7 +58,7 @@ Registrations, authorization codes, and refresh tokens live in memory. The JWT s
 - The default VPC and one of its default subnets, plus an Elastic IP. The sslip.io name is that address, so replacing the instance does not move the hostname.
 - Security group: 80 and 443 from anywhere. Port 22 stays closed unless `allowed_ssh_cidr` is set.
 - Root volume gp3, 20 GB, encrypted. A separate 1 GB encrypted volume holds the project file. IMDSv2 is required (`http_tokens = required`), and instance tags are visible to user-data.
-- The instance role can read SSM parameters under `/furniture-catalog-mcp/<environment>/` and can register with Systems Manager. User-data installs Docker and Caddy, waits until the public address is the Elastic IP, clones the public repo, and runs `deploy-app.sh`. That script reads `github-client-id`, `github-client-secret`, and `jwt-secret` from SSM and passes them into the container only when they are set. It does not print them. `GET /health` then reports `signInConfigured` for whatever was actually set.
+- The instance role can read SSM parameters under `/furniture-catalog-mcp/<environment>/` and can register with Systems Manager. User-data installs Docker and Caddy, waits until the public address is the Elastic IP, clones the public repo, and runs `deploy-app.sh`. That script reads `github-client-id`, `github-client-secret`, and `jwt-secret` from SSM. A missing or placeholder value fails the deploy before the app container is replaced. It does not print the values. It also starts Postgres in a container on the instance, with a Docker volume, and points `DATABASE_URL` at it. `GET /health` then reports `signInConfigured` true. `ci-deploy.sh` requires that flag along with the revision.
 - The container command is `node dist/index.js`. `PUBLIC_BASE_URL` is `https://<elastic-ip-with-dashes>.sslip.io`. `GIT_SHA` is the commit that was built, and `/health` returns it as `revision`.
 - Caddy listens on 80 and 443. It redirects HTTP to HTTPS and gets a Let's Encrypt certificate for that sslip.io name. A public CA will not issue one for `*.compute-1.amazonaws.com`.
 - `user_data_replace_on_change` is false. A push that only changes `src/` does not replace the instance. After tests pass, the deploy job runs `ci-deploy.sh`, which tells the instance to check out that commit and rebuild the container.
@@ -73,4 +73,4 @@ Outputs are `public_ip`, `public_dns`, `https_origin`, `mcp_url`, `instance_id`,
 
 Unit tests mock the catalog and never open a socket to Shopify. They cover the filter, page walking, one-item fetch, variant and quantity on the project list, a file reload, two bearer tokens over HTTP, a missing token with `scope="projects"`, and the OAuth code I can exercise without GitHub.
 
-The end-to-end test builds `dist/index.js` and spawns it, which is the Docker `CMD`. It calls real HTTP for `/health`, discovery, registration, `/mcp`, and the OAuth redirects. Catalog calls hit Haven & Hearth. The GitHub token URL points at the stub. `compose.yml` runs that same image when I want the container instead of a local Node process.
+The end-to-end test builds `dist/index.js` and spawns it, which is the Docker `CMD`. It calls real HTTP for `/health`, discovery, registration, the consent page, `/mcp`, and the OAuth redirects. Catalog calls hit Haven & Hearth. The GitHub token URL points at the stub. It does not need Postgres. `compose.yml` runs that same image next to Postgres when I want the container instead of a local Node process.

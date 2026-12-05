@@ -14,7 +14,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "lint": "eslint .",
-    "test": "tsx --test test/unit/catalog.test.ts test/unit/projects.test.ts test/unit/access.test.ts test/unit/oauth.test.ts test/unit/http.test.ts test/unit/ship.test.ts",
+    "test": "tsx --test test/unit/catalog.test.ts test/unit/projects.test.ts test/unit/access.test.ts test/unit/oauth.test.ts test/unit/http.test.ts test/unit/ship.test.ts test/unit/rate-limit.test.ts test/unit/schemas.test.ts",
     "test:e2e": "npm run build && tsx --test --test-concurrency=1 test/e2e/playground.e2e.ts",
     "stdio": "tsx src/stdio.ts"
   },
@@ -22,12 +22,14 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "express": "^5.3.0",
     "jose": "^6.1.3",
+    "pg": "^8.23.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/express": "^5.0.6",
     "@types/node": "^22.19.1",
+    "@types/pg": "^8.23.1",
     "eslint": "^10.16.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",

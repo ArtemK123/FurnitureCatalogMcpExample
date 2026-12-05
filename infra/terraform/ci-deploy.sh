@@ -51,7 +51,7 @@ ORIGIN="$(terraform output -raw https_origin)"
 for _ in $(seq 1 30); do
   BODY="$(curl -fsS "${ORIGIN}/health" || true)"
   echo "${BODY}"
-  if [[ "${BODY}" == *"\"revision\":\"${SHA}\""* ]]; then
+  if [[ "${BODY}" == *"\"revision\":\"${SHA}\""* && "${BODY}" == *"\"signInConfigured\":true"* ]]; then
     echo "health revision matches ${SHA}"
     exit 0
   fi
